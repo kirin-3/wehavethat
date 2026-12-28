@@ -9,15 +9,19 @@ use crate::repo::Fresh;
 
 /// Smaller functions look alike without doing the same job.
 const MIN_TOKENS: usize = 20;
-/// How close the vectors have to be at least.
-const MIN_SCORE: f32 = 0.86;
 /// How much of what two functions use they have to share at least.
-const MIN_SHARED: f32 = 0.5;
+const MIN_SHARED: f32 = 0.4;
+/// How much sharing everything adds to the closeness of the vectors, which is at most 1.
+const SHARED_WEIGHT: f32 = 0.2;
+/// What the two have to reach together. Together with the numbers above, this comes from
+/// pairs in wLib's history that were judged by hand.
+const MIN_SUM: f32 = 1.0;
 
 pub struct Match {
     /// The new function, or in a scan the first of the two.
     pub func: Arc<Func>,
     pub like: Arc<Func>,
+    /// 1 for an exact copy.
     pub score: f32,
 }
 
@@ -81,14 +85,19 @@ fn compare(a: &Func, b: &Func, vectors: &Vectors, rarity: &Rarity) -> Option<f32
 }
 
 /// The same for functions whose vectors are compared already.
-fn judge(a: &Func, b: &Func, score: f32, rarity: &Rarity) -> Option<f32> {
-    if score < MIN_SCORE || a.group != b.group || a.path == b.path {
+fn judge(a: &Func, b: &Func, close: f32, rarity: &Rarity) -> Option<f32> {
+    if close < MIN_SUM - SHARED_WEIGHT || a.group != b.group || a.path == b.path {
         return None;
     }
     if a.body == b.body {
         return Some(1.0);
     }
-    (rarity.shared(a, b) >= MIN_SHARED).then_some(score)
+    if a.changes != b.changes {
+        return None;
+    }
+    let shared = rarity.shared(a, b);
+    let sum = close + SHARED_WEIGHT * shared;
+    (shared >= MIN_SHARED && sum >= MIN_SUM).then_some(sum / (1.0 + SHARED_WEIGHT))
 }
 
 /// The closest function for each new one.

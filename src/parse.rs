@@ -44,6 +44,9 @@ pub struct Func {
     /// and the words and numbers written in it. Its own variables aren't in here, because
     /// a copy often names them differently. Hashed and sorted.
     pub uses: Vec<u64>,
+    /// The variables from outside that it changes, like the state of a component. Functions
+    /// that change different ones can't stand in for each other. Hashed and sorted.
+    pub changes: Vec<u64>,
     /// Nothing to reuse: an empty, abstract or constant function.
     pub stub: bool,
     pub test: bool,
@@ -354,6 +357,7 @@ impl Walk<'_> {
         let mut intended = around.intended;
         let own = self.own_names(node);
         let mut uses = vec![];
+        let mut changes = vec![];
         let mut stack = vec![node];
         while let Some(n) = stack.pop() {
             if n.kind().contains("comment") {
@@ -365,6 +369,7 @@ impl Walk<'_> {
             }
             if n.start_byte() >= body.start_byte() {
                 self.uses(n, &own, &mut uses);
+                changes.extend(self.changed(n, &own));
             }
             // A string counts as one token, whatever is in it.
             if n.child_count() == 0 || is_string(n) {
@@ -383,8 +388,10 @@ impl Walk<'_> {
                 stack[from..].reverse();
             }
         }
-        uses.sort_unstable();
-        uses.dedup();
+        for list in [&mut uses, &mut changes] {
+            list.sort_unstable();
+            list.dedup();
+        }
         let code = dedent(self.src, whole);
         self.out.push(Func {
             path: self.path.clone(),
@@ -397,6 +404,7 @@ impl Walk<'_> {
             tokens,
             body: short(hasher.finalize()),
             uses,
+            changes,
             stub: is_stub(body, docstring),
             test: around.test,
             intended,
@@ -409,11 +417,7 @@ impl Walk<'_> {
 impl Walk<'_> {
     /// Adds what a node contributes to `Func::uses`.
     fn uses(&self, node: Node, own: &HashSet<&str>, uses: &mut Vec<u64>) {
-        let mut add = |kind: u8, text: &str| {
-            let mut hasher = DefaultHasher::new();
-            (kind, text).hash(&mut hasher);
-            uses.push(hasher.finish());
-        };
+        let mut add = |kind: u8, text: &str| uses.push(hash(kind, text));
         const NAME: u8 = 0;
         const WORD: u8 = 1;
         match node.kind() {
@@ -443,6 +447,27 @@ impl Walk<'_> {
             }
             _ => {}
         }
+    }
+
+    /// The variable from outside that `open.value = 1`, `count += 1` or `list[0] = x` changes.
+    fn changed(&self, node: Node, own: &HashSet<&str>) -> Option<u64> {
+        let field = match node.kind() {
+            "assignment"
+            | "augmented_assignment"
+            | "assignment_expression"
+            | "augmented_assignment_expression"
+            | "compound_assignment_expr" => "left",
+            "update_expression" => "argument",
+            _ => return None,
+        };
+        let mut target = node.child_by_field_name(field)?;
+        while target.kind() != "identifier" {
+            target = ["object", "value", "expression"]
+                .iter()
+                .find_map(|field| target.child_by_field_name(field))?;
+        }
+        let name = self.text(target);
+        (!own.contains(name)).then(|| hash(0, name))
     }
 
     /// The parameters and variables of a function, and of the functions inside it.
@@ -523,6 +548,12 @@ fn named_by<'t>(
         ("arguments", _) if first => around.named_by.filter(|by| by.in_call),
         _ => None,
     }
+}
+
+fn hash(kind: u8, text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (kind, text).hash(&mut hasher);
+    hasher.finish()
 }
 
 /// `#[test]`, `#[tokio::test]`, `#[rstest]` and `#[cfg(test)]`
@@ -884,6 +915,40 @@ const size = (bytes: number): string => {
             "def f(self):\n    return self.a()\n",
             "def f(self):\n    return self.b()\n"
         ));
+    }
+
+    #[test]
+    fn changes_to_outside_variables() {
+        let count = |path: &str, src: &str| one(path, src).changes.len();
+        assert_eq!(
+            count(
+                "a.ts",
+                "const f = () => { open.value = true; n += 1; m++; list[0] = 1 }"
+            ),
+            4
+        );
+        assert_eq!(
+            count(
+                "a.ts",
+                "const f = (a) => { let b = 1; b = 2; a.c = g(b); this.d = 1 }"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                "a.py",
+                "def f(self, a):\n    b = g(a)\n    self.b = b\n    a[0] = b\n"
+            ),
+            0
+        );
+        assert_eq!(count("a.py", "def f(a):\n    CACHE[a] = g(a)\n"), 1);
+        assert_eq!(
+            count(
+                "a.rs",
+                "fn f(&mut self) { let mut a = 1; a += 1; self.b = a; }"
+            ),
+            0
+        );
     }
 
     #[test]
