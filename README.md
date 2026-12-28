@@ -94,12 +94,12 @@ Without the pairs that the limits were set with, it is 64 of 82 (78%). How many 
 
 | Time | |
 |---|---|
-| First index of wLib | 1.5 to 2 hours, once, about 1.6 functions a second |
+| First index of wLib | roughly 2 hours, once, with other work running beside it |
 | Hook when nothing changed | 16 ms |
 | Hook after one new function | 335 ms (median), 433 ms (slowest) |
 | `scan` of all of wLib | 16 s |
 
-With wLib loaded the server uses about 510 MB of memory, 310 MB of which is the model file, which the system can drop when it needs the room.
+With wLib loaded the server uses about 510 MB of memory, 300 MB of which is the model file, which the system can drop when it needs the room.
 
 ## What runs, and where things are
 
