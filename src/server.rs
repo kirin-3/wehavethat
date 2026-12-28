@@ -1,0 +1,438 @@
+//! The small server that the hooks talk to. It keeps the model and the functions of each
+//! repo in memory, notices what changed after every batch of tool calls, and answers with
+//! a message for the agent or with nothing.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::engine::{self, Engine, Vectors};
+use crate::matcher::{self, Match};
+use crate::parse::Func;
+use crate::repo::{self, Change, File, Tree};
+use crate::report;
+
+/// The server stops after this long without a hook.
+const IDLE: Duration = Duration::from_secs(60 * 60);
+/// A session that was quiet for this long no longer counts as working in the folder.
+const SESSION_QUIET: Duration = Duration::from_secs(30 * 60);
+/// More new functions than this at once come from a tool, not from an agent's own typing.
+const MAX_FRESH: usize = 60;
+/// More missing vectors than this are left to `wehavethat index`.
+const MAX_FILL: usize = 500;
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Event {
+    /// A session started: remember what the repo looks like now.
+    Start,
+    /// A batch of tool calls finished.
+    Batch,
+    /// The agent is about to stop: hand over what is still waiting.
+    Stop,
+    /// The session ended.
+    End,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Request {
+    /// Which build of the program is asking.
+    pub build: String,
+    pub event: Event,
+    pub session: String,
+    pub root: PathBuf,
+    /// Files that the tool calls named as the ones they edit.
+    #[serde(default)]
+    pub edited: Vec<PathBuf>,
+    /// The commands that ran, if any. They can change files without saying which.
+    #[serde(default)]
+    pub commands: Vec<String>,
+    /// Some tool ran that may have changed files.
+    #[serde(default)]
+    pub may_edit: bool,
+}
+
+#[derive(Serialize, Deserialize, Default, Debug)]
+pub struct Response {
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+struct Session {
+    seen: Instant,
+    /// Pairs this session was told about.
+    shown: HashSet<(String, String)>,
+    /// Messages that were ready only after the hook had stopped waiting.
+    waiting: Vec<String>,
+    /// Batches that are being worked on right now.
+    running: usize,
+}
+
+struct Repo {
+    tree: Tree,
+    sessions: HashMap<String, Session>,
+    /// Changed files that no session has answered for yet, with what they were before.
+    unclaimed: BTreeMap<String, Option<Arc<File>>>,
+}
+
+struct Server {
+    build: String,
+    engine: Mutex<Engine>,
+    vectors: Mutex<Vectors>,
+    repos: Mutex<HashMap<PathBuf, Arc<Mutex<Repo>>>>,
+    /// Hooks that need the model now. Indexing in the background lets them go first.
+    urgent: AtomicUsize,
+    last_used: Mutex<Instant>,
+}
+
+/// A panic in one request must not take the others down.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs until nobody has used it for a while.
+pub fn serve(socket: &Path) -> Result<()> {
+    if let Some(dir) = socket.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Held as long as the process lives, so that only one server runs.
+    let guard = std::fs::File::create(socket.with_extension("lock"))?;
+    if guard.try_lock().is_err() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(socket);
+    let listener = UnixListener::bind(socket)
+        .with_context(|| format!("could not listen on {}", socket.display()))?;
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+
+    let server = Arc::new(Server {
+        build: build_id(),
+        engine: Mutex::new(Engine::open()?),
+        vectors: Mutex::default(),
+        repos: Mutex::default(),
+        urgent: AtomicUsize::new(0),
+        last_used: Mutex::new(Instant::now()),
+    });
+    let (watched, path) = (server.clone(), socket.to_path_buf());
+    std::thread::spawn(move || {
+        while lock(&watched.last_used).elapsed() < IDLE {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        let _ = std::fs::remove_file(path);
+        std::process::exit(0);
+    });
+    for stream in listener.incoming().flatten() {
+        let server = server.clone();
+        std::thread::spawn(move || server.answer(stream));
+    }
+    Ok(())
+}
+
+impl Server {
+    fn answer(self: Arc<Self>, stream: UnixStream) {
+        let mut line = String::new();
+        if BufReader::new(&stream).read_line(&mut line).is_err() {
+            return;
+        }
+        let Ok(request) = serde_json::from_str::<Request>(&line) else {
+            return;
+        };
+        if request.build != self.build {
+            // The program was updated. The next hook starts the new one.
+            std::process::exit(0);
+        }
+        *lock(&self.last_used) = Instant::now();
+        let response = self.handle(&request).unwrap_or_default();
+        let mut bytes = serde_json::to_vec(&response).unwrap_or_default();
+        bytes.push(b'\n');
+        let sent = (&stream).write_all(&bytes);
+        // The hook gave up waiting. The next one gets the message.
+        if let (Err(_), Some(message)) = (sent, response.message) {
+            let repo = self.repo(&request.root);
+            if let Some(session) = lock(&repo).sessions.get_mut(&request.session) {
+                session.waiting.push(message);
+            }
+        }
+    }
+
+    fn repo(&self, root: &Path) -> Arc<Mutex<Repo>> {
+        let mut repos = lock(&self.repos);
+        let new = || {
+            Arc::new(Mutex::new(Repo {
+                tree: Tree::default(),
+                sessions: HashMap::new(),
+                unclaimed: BTreeMap::new(),
+            }))
+        };
+        repos.entry(root.to_path_buf()).or_insert_with(new).clone()
+    }
+
+    fn handle(self: &Arc<Self>, request: &Request) -> Result<Response> {
+        let repo = self.repo(&request.root);
+        match request.event {
+            Event::Start => {
+                lock(&repo).start(request);
+                self.fill(repo);
+                Ok(Response::default())
+            }
+            Event::Batch => self.batch(request, &repo),
+            Event::Stop => Ok(self.stop(request, &repo)),
+            Event::End => {
+                let mut repo = lock(&repo);
+                repo.sessions.remove(&request.session);
+                repo.unclaimed.clear();
+                Ok(Response::default())
+            }
+        }
+    }
+
+    fn batch(self: &Arc<Self>, request: &Request, repo: &Arc<Mutex<Repo>>) -> Result<Response> {
+        let (fresh, all) = {
+            let mut repo = lock(repo);
+            if !repo.sessions.contains_key(&request.session) {
+                // The server came up in the middle of the session. What changed before
+                // can't be told apart from what was there, so start from here.
+                repo.start(request);
+                drop(repo);
+                self.fill(self.repo(&request.root));
+                return Ok(Response::default());
+            }
+            let changes = repo.claim(request);
+            let mut fresh = repo::fresh(&changes);
+            fresh.retain(|f| matcher::eligible(&f.func));
+            fresh.truncate(MAX_FRESH);
+            let all: Vec<_> = repo.tree.funcs().filter(|f| matcher::eligible(f)).cloned().collect();
+            repo.session(request).running += 1;
+            (fresh, all)
+        };
+        let matches = self.search(&fresh, &all);
+        let mut guard = lock(repo);
+        let session = guard.session(request);
+        session.running -= 1;
+        let mut matches = matches?;
+        matches.retain(|m| session.shown.insert(m.pair()));
+        let mut messages = std::mem::take(&mut session.waiting);
+        messages.extend(report::message(&matches));
+        drop(guard);
+        if fresh.is_empty() {
+            // Code can also come from a git pull. It has to be in the index too.
+            self.fill(repo.clone());
+        }
+        Ok(Response {
+            message: (!messages.is_empty()).then(|| messages.join("\n\n")),
+        })
+    }
+
+    fn search(&self, fresh: &[repo::Fresh], all: &[Arc<Func>]) -> Result<Vec<Match>> {
+        if fresh.is_empty() {
+            return Ok(vec![]);
+        }
+        let needed = fresh.iter().flat_map(|f| [Some(&f.func), f.before.as_ref()]);
+        let needed: Vec<_> = needed.flatten().cloned().collect();
+        let mut vectors = Vectors::new();
+        self.urgent.fetch_add(1, Ordering::SeqCst);
+        let result = lock(&self.engine).embed_all(needed.into_iter(), &mut vectors, |_, _| {});
+        self.urgent.fetch_sub(1, Ordering::SeqCst);
+        result?;
+        let mut known = lock(&self.vectors);
+        known.extend(vectors);
+        Ok(matcher::find(fresh, all, &known))
+    }
+
+    fn stop(&self, request: &Request, repo: &Mutex<Repo>) -> Response {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let mut repo = lock(repo);
+            let Some(session) = repo.sessions.get_mut(&request.session) else {
+                return Response::default();
+            };
+            if session.running == 0 || Instant::now() > deadline {
+                let waiting = std::mem::take(&mut session.waiting);
+                return Response {
+                    message: (!waiting.is_empty()).then(|| waiting.join("\n\n")),
+                };
+            }
+            drop(repo);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Loads the vectors of a repo and computes the missing ones, in the background.
+    fn fill(self: &Arc<Self>, repo: Arc<Mutex<Repo>>) {
+        let server = self.clone();
+        std::thread::spawn(move || {
+            let funcs: Vec<_> = {
+                let repo = lock(&repo);
+                repo.tree.funcs().filter(|f| matcher::eligible(f)).cloned().collect()
+            };
+            let mut todo = engine::missing(funcs.into_iter(), &lock(&server.vectors));
+            let Ok(found) = lock(&server.engine).stored(todo.iter()) else {
+                return;
+            };
+            todo.retain(|f| !found.contains_key(&f.key));
+            lock(&server.vectors).extend(found);
+            let _ = lock(&server.engine).load_model();
+            // Too many to do while someone works. That is what `wehavethat index` is for.
+            if todo.len() > MAX_FILL {
+                return;
+            }
+            let mut done = 0;
+            while done < todo.len() {
+                while server.urgent.load(Ordering::SeqCst) > 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let mut vectors = Vectors::new();
+                let Ok(n) = lock(&server.engine).embed_some(&todo[done..], &mut vectors) else {
+                    return;
+                };
+                done += n;
+                lock(&server.vectors).extend(vectors);
+            }
+        });
+    }
+}
+
+impl Repo {
+    fn session(&mut self, request: &Request) -> &mut Session {
+        let session = self.sessions.entry(request.session.clone()).or_insert_with(|| Session {
+            seen: Instant::now(),
+            shown: HashSet::new(),
+            waiting: vec![],
+            running: 0,
+        });
+        session.seen = Instant::now();
+        session
+    }
+
+    /// Whether another session works in this folder too.
+    fn shared(&self, request: &Request) -> bool {
+        let mut sessions = self.sessions.iter();
+        sessions.any(|(id, s)| *id != request.session && s.seen.elapsed() < SESSION_QUIET)
+    }
+
+    fn refresh(&mut self, root: &Path) {
+        for Change { path, old, .. } in self.tree.refresh(root) {
+            self.unclaimed.entry(path).or_insert(old);
+        }
+    }
+
+    fn start(&mut self, request: &Request) {
+        self.refresh(&request.root);
+        if !self.shared(request) {
+            self.unclaimed.clear();
+        }
+        self.session(request);
+    }
+
+    /// The changes that this session made. When it can't be told who made a change,
+    /// nobody is asked about it.
+    fn claim(&mut self, request: &Request) -> Vec<Change> {
+        self.refresh(&request.root);
+        self.session(request);
+        let shared = self.shared(request);
+        let from_git = request.commands.iter().any(|c| switches_code(c));
+        let edited: HashSet<&Path> = request
+            .edited
+            .iter()
+            .filter_map(|p| p.strip_prefix(&request.root).ok())
+            .collect();
+        let mut claimed = vec![];
+        let mut left = BTreeMap::new();
+        for (path, old) in std::mem::take(&mut self.unclaimed) {
+            let mine = if edited.contains(Path::new(&path)) {
+                true
+            } else if from_git {
+                continue;
+            } else if shared {
+                let file = path.rsplit('/').next().unwrap_or(&path);
+                request.commands.iter().any(|c| c.contains(file))
+            } else if request.may_edit {
+                true
+            } else {
+                // Someone else, most likely the user in an editor.
+                continue;
+            };
+            if mine {
+                let new = self.tree.files.get(&path).cloned();
+                claimed.push(Change { path, old, new });
+            } else {
+                left.insert(path, old);
+            }
+        }
+        self.unclaimed = left;
+        claimed
+    }
+}
+
+/// Whether a command makes git replace files with other versions of them. That code was
+/// written before.
+fn switches_code(command: &str) -> bool {
+    let words = command.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'));
+    let mut after_git = false;
+    for word in words.filter(|w| !w.is_empty()) {
+        after_git |= word == "git" || word == "gh";
+        let switches = matches!(
+            word,
+            "checkout" | "switch" | "pull" | "merge" | "rebase" | "reset" | "stash" | "restore"
+                | "cherry-pick" | "revert" | "am"
+        );
+        if after_git && switches {
+            return true;
+        }
+    }
+    false
+}
+
+/// Changes whenever the program is built again.
+pub fn build_id() -> String {
+    let built = std::env::current_exe().and_then(std::fs::metadata).and_then(|m| m.modified());
+    format!("{} {:?}", env!("CARGO_PKG_VERSION"), built.ok())
+}
+
+pub fn socket_path() -> Result<PathBuf> {
+    match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => Ok(PathBuf::from(dir).join("wehavethat.sock")),
+        None => Ok(engine::data_dir()?.join("server.sock")),
+    }
+}
+
+/// Asks the server. `None` when it isn't there or takes too long.
+pub fn ask(request: &Request, patience: Duration) -> Option<Response> {
+    let stream = UnixStream::connect(socket_path().ok()?).ok()?;
+    stream.set_read_timeout(Some(patience)).ok()?;
+    stream.set_write_timeout(Some(patience)).ok()?;
+    let mut line = serde_json::to_vec(request).ok()?;
+    line.push(b'\n');
+    (&stream).write_all(&line).ok()?;
+    let mut answer = String::new();
+    BufReader::new(&stream).read_line(&mut answer).ok()?;
+    serde_json::from_str(&answer).ok()
+}
+
+/// Starts the server on its own, so that it outlives the hook, and waits until it listens.
+pub fn start() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    Command::new(std::env::current_exe()?)
+        .arg("serve")
+        .current_dir("/")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let socket = socket_path()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while UnixStream::connect(&socket).is_err() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}

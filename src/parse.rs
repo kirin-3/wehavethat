@@ -32,6 +32,8 @@ pub struct Func {
     pub end: usize,
     pub group: Group,
     pub code: String,
+    /// A hash of `code`, under which its vector is stored.
+    pub key: Hash,
     /// Code tokens, without comments and docstrings.
     pub tokens: usize,
     /// Changes when the code changes, but not when only comments, layout or the name do.
@@ -346,15 +348,17 @@ impl Walk<'_> {
                 stack[from..].reverse();
             }
         }
+        let code = dedent(self.src, whole);
         self.out.push(Func {
             path: self.path.clone(),
             owner: around.owner.to_string(),
             line: self.line0 + whole.start_position().row + 1,
             end: self.line0 + whole.end_position().row + 1,
             group: self.group,
-            code: dedent(self.src, whole),
+            key: short(Sha256::digest(&code)),
+            code,
             tokens,
-            body: hasher.finalize()[..16].try_into().unwrap(),
+            body: short(hasher.finalize()),
             stub: is_stub(body, docstring),
             test: around.test,
             intended,
@@ -393,6 +397,10 @@ fn named_by<'t>(
         ("arguments", _) if first => around.named_by.filter(|by| by.in_call),
         _ => None,
     }
+}
+
+fn short(digest: impl AsRef<[u8]>) -> Hash {
+    digest.as_ref()[..16].try_into().unwrap()
 }
 
 fn docstring(body: Node) -> Option<Node> {

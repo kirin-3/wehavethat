@@ -15,10 +15,10 @@ use llama_cpp_2::token::LlamaToken;
 pub const DIMS: usize = 256;
 
 /// The model reads at most this many tokens of a function.
-const MAX_TOKENS: usize = 1024;
+const MAX_TOKENS: usize = 512;
 /// Tokens and functions per run of the model.
-const BATCH_TOKENS: usize = 2048;
-const BATCH_SEQS: usize = 32;
+const BATCH_TOKENS: usize = 1024;
+const BATCH_SEQS: usize = 16;
 
 pub struct Embedder {
     // Dropped before the model it borrows from.
@@ -27,7 +27,9 @@ pub struct Embedder {
 }
 
 impl Embedder {
-    pub fn load(path: &Path, threads: usize) -> Result<Self> {
+    pub fn load(path: &Path) -> Result<Self> {
+        // Real cores do the work; a second thread on the same core only gets in the way.
+        let threads = physical_cores();
         let backend = LlamaBackend::builder().with_void_logging(true).init()?;
         // Both live as long as the process, which loads one model once.
         let backend: &'static LlamaBackend = Box::leak(Box::new(backend));
@@ -96,4 +98,14 @@ fn shorten(full: &[f32]) -> Result<Vec<f32>> {
     let len = head.iter().map(|x| x * x).sum::<f32>().sqrt();
     ensure!(len.is_finite() && len > 0.0, "the model gave an unusable vector");
     Ok(head.iter().map(|x| x / len).collect())
+}
+
+fn physical_cores() -> usize {
+    let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let siblings = "/sys/devices/system/cpu/cpu0/topology/thread_siblings_list";
+    let per_core = std::fs::read_to_string(siblings).map_or(1, |s| {
+        // "0,8" or "0-1"
+        s.trim().split([',', '-']).count().max(1)
+    });
+    (logical / per_core).max(1)
 }
