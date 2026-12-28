@@ -23,8 +23,14 @@ use crate::report;
 
 /// The server stops after this long without a hook.
 const IDLE: Duration = Duration::from_secs(60 * 60);
+/// A session that never said it ended is forgotten after this long.
+const SESSION_LOST: Duration = Duration::from_secs(12 * 60 * 60);
+/// A subagent that was quiet for this long is done.
+const AGENT_QUIET: Duration = Duration::from_secs(10 * 60);
 /// A session that was quiet for this long no longer counts as working in the folder.
 const SESSION_QUIET: Duration = Duration::from_secs(30 * 60);
+/// Claude Code puts longer texts into a file, where the agent may not look.
+const MAX_MESSAGE: usize = 9_500;
 /// More new functions than this at once come from a tool, not from an agent's own typing.
 const MAX_FRESH: usize = 60;
 /// More missing vectors than this are left to `wehavethat index`.
@@ -49,6 +55,9 @@ pub struct Request {
     pub build: String,
     pub event: Event,
     pub session: String,
+    /// The subagent, or "" for the main one.
+    #[serde(default)]
+    pub agent: String,
     pub root: PathBuf,
     /// Files that the tool calls named as the ones they edit.
     #[serde(default)]
@@ -75,6 +84,27 @@ struct Session {
     waiting: Vec<String>,
     /// Batches that are being worked on right now.
     running: usize,
+    /// When each of its agents was last seen.
+    agents: HashMap<String, Instant>,
+}
+
+impl Session {
+    /// As many of the waiting messages as fit. The rest comes with the next hook.
+    fn take(&mut self) -> Response {
+        let mut message = String::new();
+        while let Some(next) = self.waiting.first() {
+            if !message.is_empty() && message.len() + next.len() > MAX_MESSAGE {
+                break;
+            }
+            if !message.is_empty() {
+                message += "\n\n";
+            }
+            message += &self.waiting.remove(0);
+        }
+        Response {
+            message: (!message.is_empty()).then_some(message),
+        }
+    }
 }
 
 struct Repo {
@@ -187,11 +217,26 @@ impl Server {
             Event::Batch => self.batch(request, &repo),
             Event::Stop => Ok(self.stop(request, &repo)),
             Event::End => {
-                let mut repo = lock(&repo);
-                repo.sessions.remove(&request.session);
-                repo.unclaimed.clear();
+                let mut ended = lock(&repo);
+                ended.sessions.remove(&request.session);
+                ended.unclaimed.clear();
+                drop(ended);
+                self.forget();
                 Ok(Response::default())
             }
+        }
+    }
+
+    /// Lets go of repos that nobody works in any more.
+    fn forget(&self) {
+        let mut repos = lock(&self.repos);
+        repos.retain(|_, repo| {
+            let mut repo = lock(repo);
+            repo.sessions.retain(|_, s| s.seen.elapsed() < SESSION_LOST);
+            !repo.sessions.is_empty()
+        });
+        if repos.is_empty() {
+            lock(&self.vectors).clear();
         }
     }
 
@@ -209,7 +254,9 @@ impl Server {
             let changes = repo.claim(request);
             let mut fresh = repo::fresh(&changes);
             fresh.retain(|f| matcher::eligible(&f.func));
-            fresh.truncate(MAX_FRESH);
+            if fresh.len() > MAX_FRESH {
+                fresh.clear();
+            }
             let all: Vec<_> = repo
                 .tree
                 .funcs()
@@ -225,16 +272,14 @@ impl Server {
         session.running -= 1;
         let mut matches = matches?;
         matches.retain(|m| session.shown.insert(m.pair()));
-        let mut messages = std::mem::take(&mut session.waiting);
-        messages.extend(report::message(&matches));
+        session.waiting.extend(report::message(&matches));
+        let response = session.take();
         drop(guard);
         if fresh.is_empty() {
             // Code can also come from a git pull. It has to be in the index too.
             self.fill(repo.clone());
         }
-        Ok(Response {
-            message: (!messages.is_empty()).then(|| messages.join("\n\n")),
-        })
+        Ok(response)
     }
 
     fn search(&self, fresh: &[repo::Fresh], all: &[Arc<Func>]) -> Result<Vec<Match>> {
@@ -263,10 +308,7 @@ impl Server {
                 return Response::default();
             };
             if session.running == 0 || Instant::now() > deadline {
-                let waiting = std::mem::take(&mut session.waiting);
-                return Response {
-                    message: (!waiting.is_empty()).then(|| waiting.join("\n\n")),
-                };
+                return session.take();
             }
             drop(repo);
             std::thread::sleep(Duration::from_millis(20));
@@ -322,8 +364,13 @@ impl Repo {
                 shown: HashSet::new(),
                 waiting: vec![],
                 running: 0,
+                agents: HashMap::new(),
             });
         session.seen = Instant::now();
+        session
+            .agents
+            .retain(|_, seen| seen.elapsed() < AGENT_QUIET);
+        session.agents.insert(request.agent.clone(), Instant::now());
         session
     }
 
@@ -351,7 +398,7 @@ impl Repo {
     /// nobody is asked about it.
     fn claim(&mut self, request: &Request) -> Vec<Change> {
         self.refresh(&request.root);
-        self.session(request);
+        let alone = self.session(request).agents.len() == 1;
         let shared = self.shared(request);
         let from_git = request.commands.iter().any(|c| switches_code(c));
         let edited: HashSet<&Path> = request
@@ -367,13 +414,18 @@ impl Repo {
             } else if from_git {
                 continue;
             } else if shared {
-                let file = path.rsplit('/').next().unwrap_or(&path);
-                request.commands.iter().any(|c| c.contains(file))
+                request
+                    .commands
+                    .iter()
+                    .any(|c| writes(c, &path, &request.root))
             } else if request.may_edit {
                 true
-            } else {
+            } else if alone {
                 // Someone else, most likely the user in an editor.
                 continue;
+            } else {
+                // Or one of the other subagents, which will tell us soon.
+                false
             };
             if mine {
                 let new = self.tree.files.get(&path).cloned();
@@ -387,10 +439,24 @@ impl Repo {
     }
 }
 
+/// Whether a command names a file and looks like it writes to it, not only reads it.
+fn writes(command: &str, path: &str, root: &Path) -> bool {
+    const WRITERS: [&str; 12] = [
+        "sed", "perl", "tee", "mv", "cp", "patch", "python", "python3", "node", "ruby", "awk", "dd",
+    ];
+    let edge = |c: char| !(c.is_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'));
+    let full = root.join(path);
+    let named = command.split(edge).any(|w| {
+        let w = w.strip_prefix("./").unwrap_or(w);
+        w == path || Path::new(w) == full
+    });
+    named && (command.contains('>') || command.split(edge).any(|w| WRITERS.contains(&w)))
+}
+
 /// Whether a command makes git replace files with other versions of them. That code was
 /// written before.
 fn switches_code(command: &str) -> bool {
-    let trim = |w: &'_ str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    let trim = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
     let mut words = command.split_whitespace().peekable();
     while let Some(word) = words.next() {
         let program = trim(word.rsplit('/').next().unwrap_or(word));
@@ -399,11 +465,21 @@ fn switches_code(command: &str) -> bool {
         }
         // `git -C folder -c name=value checkout`, `gh pr checkout`
         while let Some(option) = words.next_if(|w| w.starts_with('-') || trim(w) == "pr") {
-            if matches!(option, "-C" | "-c") {
-                words.next();
+            if !matches!(option, "-C" | "-c") {
+                continue;
+            }
+            // The value can be in quotes, with spaces.
+            let value = words.next().unwrap_or("");
+            let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
+            if let Some(quote) = quote.filter(|q| value.len() < 2 || !value.ends_with(*q)) {
+                let _ = words.by_ref().find(|w| w.ends_with(quote));
             }
         }
-        let action = words.peek().map(|w| trim(w)).unwrap_or_default();
+        let action = words.next().map(trim).unwrap_or_default();
+        // These make a branch and leave the files alone.
+        let creates = words
+            .peek()
+            .is_some_and(|w| matches!(*w, "-b" | "-B" | "-c" | "-C"));
         let switches = [
             "checkout",
             "switch",
@@ -417,7 +493,7 @@ fn switches_code(command: &str) -> bool {
             "revert",
             "am",
         ];
-        if switches.contains(&action.as_str()) {
+        if switches.contains(&action.as_str()) && !creates {
             return true;
         }
     }
@@ -452,10 +528,10 @@ pub fn ask(request: &Request, patience: Duration) -> Option<Response> {
     serde_json::from_str(&answer).ok()
 }
 
-/// Starts the server on its own, so that it outlives the hook, and waits until it listens.
-pub fn start() -> Result<()> {
+/// Starts the server on its own, so that it outlives the hook. Says whether it listens.
+pub fn start() -> Result<bool> {
     use std::os::unix::process::CommandExt;
-    Command::new(std::env::current_exe()?)
+    let mut child = Command::new(std::env::current_exe()?)
         .arg("serve")
         .current_dir("/")
         .process_group(0)
@@ -464,11 +540,19 @@ pub fn start() -> Result<()> {
         .stderr(Stdio::null())
         .spawn()?;
     let socket = socket_path()?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while UnixStream::connect(&socket).is_err() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        // It also ends when another hook was quicker to start one.
+        let ended = child.try_wait()?.is_some();
+        if UnixStream::connect(&socket).is_ok() {
+            return Ok(true);
+        }
+        if ended {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -504,6 +588,7 @@ mod tests {
                 build: String::new(),
                 event: Event::Batch,
                 session: session.into(),
+                agent: String::new(),
                 root: self.0.clone(),
                 edited: vec![],
                 commands: vec![],
@@ -577,6 +662,8 @@ mod tests {
         // It can't be told who made these, so nobody hears about them.
         assert!(f.runs("a", "make").is_empty());
         assert_eq!(f.edits("b", "b.py"), ["b.py"]);
+        assert!(f.runs("a", "cat early.py").is_empty());
+        assert!(f.runs("a", "sed -i s/x/y/ very_early.py").is_empty());
         assert_eq!(f.runs("a", "sed -i s/x/y/ early.py"), ["early.py"]);
         assert!(f.edits("b", "early.py").is_empty());
         // Once b is gone, what is left over isn't pinned on a.
@@ -585,6 +672,33 @@ mod tests {
         f.1.sessions.remove("b");
         f.1.unclaimed.clear();
         assert!(f.runs("a", "make").is_empty());
+    }
+
+    #[test]
+    fn a_subagent_that_only_reads_leaves_changes_to_the_others() {
+        let mut f = Folder::new("agents");
+        f.start("a");
+        let request = |f: &Folder, agent: &str| Request {
+            agent: agent.into(),
+            ..f.request("a")
+        };
+        let (one, mut two) = (request(&f, "one"), request(&f, "two"));
+        f.claim(one);
+        f.write("new.py", 1);
+        assert!(f.claim(request(&f, "one")).is_empty());
+        two.may_edit = true;
+        assert_eq!(f.claim(two), ["new.py"]);
+    }
+
+    #[test]
+    fn long_messages_are_handed_over_in_parts() {
+        let mut f = Folder::new("long");
+        let request = f.request("a");
+        let session = f.1.session(&request);
+        session.waiting = vec!["a".repeat(6_000), "b".repeat(6_000), "c".into()];
+        assert_eq!(session.take().message.unwrap().len(), 6_000);
+        assert_eq!(session.take().message.unwrap().len(), 6_003);
+        assert!(session.take().message.is_none());
     }
 
     #[test]
@@ -609,6 +723,9 @@ mod tests {
         assert!(switches_code("gh pr checkout 5"));
         assert!(!switches_code("git commit -m 'merge the two lists'"));
         assert!(!switches_code("git status; ./reset.sh"));
+        assert!(switches_code("git -C \"/my repo\" pull"));
+        assert!(!switches_code("git checkout -b feat"));
+        assert!(!switches_code("git switch -c feat && ls"));
         assert!(!switches_code("npm run merge"));
         assert!(!switches_code("git apply fix.patch"));
     }

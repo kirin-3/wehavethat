@@ -2,6 +2,7 @@
 
 use std::num::NonZeroU32;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, ensure};
 use llama_cpp_2::context::LlamaContext;
@@ -31,9 +32,11 @@ impl Embedder {
     pub fn load(path: &Path) -> Result<Self> {
         // Real cores do the work; a second thread on the same core only gets in the way.
         let threads = physical_cores();
-        let backend = LlamaBackend::builder().with_void_logging(true).init()?;
-        // Both live as long as the process, which loads one model once.
-        let backend: &'static LlamaBackend = Box::leak(Box::new(backend));
+        // It can only be started once, also when loading the model fails after it.
+        static BACKEND: OnceLock<Option<LlamaBackend>> = OnceLock::new();
+        let backend =
+            BACKEND.get_or_init(|| LlamaBackend::builder().with_void_logging(true).init().ok());
+        let backend = backend.as_ref().context("could not start llama.cpp")?;
         let gpu = if cfg!(feature = "vulkan") { 999 } else { 0 };
         let model = LlamaModel::load_from_file(
             backend,
@@ -41,6 +44,7 @@ impl Embedder {
             &LlamaModelParams::default().with_n_gpu_layers(gpu),
         )
         .with_context(|| format!("could not load the model at {}", path.display()))?;
+        // Lives as long as the process, which loads one model once.
         let model: &'static LlamaModel = Box::leak(Box::new(model));
         let params = LlamaContextParams::default()
             .with_n_ctx(NonZeroU32::new(BATCH_TOKENS as u32))

@@ -16,8 +16,9 @@ use crate::server::{self, Event, Request};
 const SETTINGS: &str = ".claude/settings.local.json";
 
 /// The hook, the longest that Claude Code waits for it in seconds, and whether it waits.
-const EVENTS: [(&str, u64, bool); 4] = [
+const EVENTS: [(&str, u64, bool); 5] = [
     ("SessionStart", 20, false),
+    ("UserPromptSubmit", 3, true),
     ("PostToolBatch", 5, true),
     ("Stop", 12, true),
     ("SessionEnd", 1, true),
@@ -65,7 +66,7 @@ pub fn off(root: &Path) -> Result<()> {
         println!("Warnings were not on in {}.", root.display());
         return Ok(());
     }
-    if settings.is_empty() {
+    if settings.is_empty() && !path.is_symlink() {
         fs::remove_file(&path)?;
     } else {
         write(&path, &settings)?;
@@ -86,7 +87,20 @@ fn read(path: &Path) -> Result<Map<String, Value>> {
 fn write(path: &Path, settings: &Map<String, Value>) -> Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
     let text = serde_json::to_string_pretty(settings)? + "\n";
-    fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
+    // Written next to the file and then moved over it, so that a full disk or a crash
+    // never leaves half of it. If it is a link, the file it points to is the one.
+    let path = path.canonicalize().unwrap_or(path.to_path_buf());
+    let new = path.with_extension(format!("json.{}", std::process::id()));
+    let result = fs::write(&new, text)
+        .and_then(|()| match fs::metadata(&path) {
+            Ok(old) => fs::set_permissions(&new, old.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| fs::rename(&new, &path));
+    if result.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    result.with_context(|| format!("could not write {}", path.display()))
 }
 
 /// Takes our hooks out and leaves everyone else's. Says whether there were any.
@@ -131,6 +145,8 @@ pub fn run() -> Result<()> {
     let name = input["hook_event_name"].as_str().unwrap_or("");
     let (event, patience) = match name {
         "SessionStart" => (Event::Start, 15),
+        // What changed while the user was typing isn't the agent's work.
+        "UserPromptSubmit" => (Event::Start, 1),
         "PostToolBatch" => (Event::Batch, 3),
         "Stop" => (Event::Stop, 10),
         "SessionEnd" => (Event::End, 1),
@@ -143,6 +159,7 @@ pub fn run() -> Result<()> {
         build: server::build_id(),
         event,
         session: input["session_id"].as_str().unwrap_or("").to_string(),
+        agent: input["agent_id"].as_str().unwrap_or("").to_string(),
         root,
         edited: vec![],
         commands: vec![],
@@ -171,13 +188,12 @@ pub fn run() -> Result<()> {
     let mut response = server::ask(&request, Duration::from_secs(patience));
     if response.is_none() && matches!(event, Event::Start | Event::Batch) {
         // Not running, or running an older build. Without a model there is nothing to run.
-        if !crate::engine::model_path()?.exists() {
+        if !crate::engine::model_path()?.exists() || !server::start()? {
             return Ok(());
         }
-        server::start()?;
-        if event == Event::Start {
-            response = server::ask(&request, Duration::from_secs(patience));
-        }
+        // From here on it can tell what is new.
+        request.event = Event::Start;
+        response = server::ask(&request, Duration::from_secs(1));
     }
     if let Some(message) = response.and_then(|r| r.message) {
         let output = json!({

@@ -87,7 +87,7 @@ pub fn is_test_path(path: &str) -> bool {
         )
     }) || stem.starts_with("test_")
         || stem.ends_with("_test")
-        || stem == "conftest"
+        || matches!(stem, "conftest" | "test" | "tests")
         || file.contains(".test.")
         || file.contains(".spec.")
 }
@@ -300,8 +300,7 @@ impl Walk<'_> {
                 if child.kind().contains("comment") {
                     intended |= self.text(child).contains(MARKER);
                 } else if child.kind() == "attribute_item" {
-                    let attr = self.text(child);
-                    test |= attr.contains("test") && !attr.contains("not(test)");
+                    test |= marks_test(self.text(child));
                 } else if child.is_named() {
                     let named_by = named_by(node, cursor.field_name(), first, &around);
                     stack.push((
@@ -526,6 +525,16 @@ fn named_by<'t>(
     }
 }
 
+/// `#[test]`, `#[tokio::test]`, `#[rstest]` and `#[cfg(test)]`
+fn marks_test(attribute: &str) -> bool {
+    let inner = attribute.trim_start_matches(['#', '[', ' ']);
+    let end = inner.find(['(', ']', '=', ' ']).unwrap_or(inner.len());
+    let (name, rest) = inner.split_at(end);
+    let mut words = rest.split(|c: char| !c.is_alphanumeric() && c != '_');
+    let for_tests = name == "cfg" && words.any(|w| w == "test") && !rest.contains("not(test");
+    name.ends_with("test") || for_tests
+}
+
 /// A string without code inside.
 fn is_string(node: Node) -> bool {
     let string = matches!(
@@ -602,6 +611,9 @@ fn is_work(kind: &str) -> bool {
                 | "if_expression"
                 | "match_expression"
                 | "for_statement"
+                | "for_in_statement"
+                | "switch_statement"
+                | "match_statement"
                 | "while_statement"
                 | "try_statement"
                 | "with_statement"
@@ -711,6 +723,10 @@ fn plain() { a() }
 mod tests { fn helper() { a() } }
 #[cfg(not(test))]
 fn real() { a() }
+#[doc = \"the latest\"]
+fn documented() { a() }
+#[tokio::test]
+async fn t2() { a() }
 ";
         let funcs = parse("a.rs", src);
         let tests: Vec<_> = funcs
@@ -718,10 +734,18 @@ fn real() { a() }
             .filter(|f| f.test)
             .map(|f| f.name.as_str())
             .collect();
-        assert_eq!(tests, ["t", "helper"]);
+        assert_eq!(tests, ["t", "helper", "t2"]);
         assert_eq!(
             names("a.rs", src),
-            ["a:1", "t:4", "plain:5", "helper:7", "real:9"]
+            [
+                "a:1",
+                "t:4",
+                "plain:5",
+                "helper:7",
+                "real:9",
+                "documented:11",
+                "t2:13"
+            ]
         );
         assert_eq!(funcs.iter().find(|f| f.name == "a").unwrap().owner, "Repo");
     }
@@ -779,6 +803,13 @@ const size = (bytes: number): string => {
             assert!(one("a.py", src).stub, "{src}");
         }
         assert!(!one("a.py", "def f(a):\n    return g(a)\n").stub);
+        assert!(
+            !one(
+                "a.ts",
+                "function f(k) { switch (k) { case 1: return 'a'; default: return 'b' } }"
+            )
+            .stub
+        );
         assert!(one("a.ts", "const f = () => {}").stub);
         assert!(one("a.ts", "const f = () => name").stub);
         assert!(!one("a.ts", "const f = (n) => `${n} B`").stub);
@@ -873,6 +904,8 @@ const size = (bytes: number): string => {
             "ui/a.test.ts",
             "a/__tests__/b.js",
             "conftest.py",
+            "app/tests.py",
+            "src/tests.rs",
         ] {
             assert!(is_test_path(path), "{path}");
         }

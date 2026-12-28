@@ -122,6 +122,12 @@ pub fn fetch_model() -> Result<()> {
     }
     fs::create_dir_all(data_dir()?)?;
     let part = path.with_extension("part");
+    // Two downloads into the same file would ruin it.
+    let guard = fs::File::create(path.with_extension("lock"))?;
+    guard.lock()?;
+    if path.exists() {
+        return Ok(());
+    }
     eprintln!("Downloading the model, EmbeddingGemma 2 (310 MB), once.");
     let status = Command::new("curl")
         .args(["-fL", "--retry", "3", "-C", "-", "--progress-bar", "-o"])

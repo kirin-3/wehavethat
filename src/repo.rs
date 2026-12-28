@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail, ensure};
 use ignore::WalkBuilder;
+use ignore::gitignore::Gitignore;
 
 use crate::parse::{self, Func, Hash};
 
@@ -91,9 +92,10 @@ impl Tree {
             root,
             &["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit],
         )?;
+        let left_out = left_out(root);
         let paths: Vec<_> = out
             .split('\0')
-            .filter(|p| wanted(p))
+            .filter(|p| wanted(p) && !left_out(p))
             .map(String::from)
             .collect();
         let files = files_at(root, commit, paths)?;
@@ -125,8 +127,16 @@ fn read_file(path: &str, src: &[u8], stamp: Stamp) -> File {
 
 /// The source files git would see, tracked or not, with paths relative to the root.
 fn list(root: &Path) -> BTreeMap<String, Stamp> {
+    let top = root.to_path_buf();
     WalkBuilder::new(root)
+        .hidden(false)
+        .ignore(false)
         .add_custom_ignore_filename(IGNORE_FILE)
+        // Another repo or a worktree inside this one isn't part of it.
+        .filter_entry(move |e| {
+            let folder = e.file_type().is_some_and(|t| t.is_dir());
+            !folder || e.path() == top || e.file_name() != ".git" && !e.path().join(".git").exists()
+        })
         .build()
         .filter_map(|entry| {
             let entry = entry.ok()?;
@@ -134,14 +144,19 @@ fn list(root: &Path) -> BTreeMap<String, Stamp> {
                 return None;
             }
             let path = entry.path().strip_prefix(root).ok()?.to_str()?;
-            let path = path.replace(std::path::MAIN_SEPARATOR, "/");
-            if !wanted(&path) {
+            if !wanted(path) {
                 return None;
             }
             let meta = entry.metadata().ok()?;
-            Some((path, (meta.len(), meta.modified().ok())))
+            Some((path.to_string(), (meta.len(), meta.modified().ok())))
         })
         .collect()
+}
+
+/// What `.wehavethatignore` leaves out, for files that don't come from the disk.
+fn left_out(root: &Path) -> impl Fn(&str) -> bool {
+    let rules = Gitignore::new(root.join(IGNORE_FILE)).0;
+    move |path| rules.matched_path_or_any_parents(path, false).is_ignore()
 }
 
 /// Runs `work` on every item, on all cores.
@@ -224,7 +239,11 @@ pub fn changes(root: &Path, from: &str, to: Option<&str>, tree: &Tree) -> Result
         let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
         paths.extend(untracked.split('\0').map(String::from));
     }
-    let mut paths: Vec<_> = paths.into_iter().filter(|p| wanted(p)).collect();
+    let left_out = left_out(root);
+    let mut paths: Vec<_> = paths
+        .into_iter()
+        .filter(|p| wanted(p) && !left_out(p))
+        .collect();
     paths.sort();
     let old = files_at(root, from, paths)?;
     let changes = old.into_iter().map(|(path, old)| Change {
@@ -232,7 +251,10 @@ pub fn changes(root: &Path, from: &str, to: Option<&str>, tree: &Tree) -> Result
         path,
         old,
     });
-    Ok(changes.collect())
+    // Neither side has files that the index leaves out.
+    Ok(changes
+        .filter(|c| c.old.is_some() || c.new.is_some())
+        .collect())
 }
 
 /// Reads files as they were in a commit. A file that wasn't there comes back as `None`.
@@ -302,6 +324,25 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The commit to compare with for uncommitted changes. Before the first commit, that is
+/// an empty folder.
+pub fn head(root: &Path) -> Result<String> {
+    git(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .or_else(|_| git(root, &["hash-object", "-t", "tree", "/dev/null"]))
+        .map(|id| id.trim().to_string())
+}
+
+/// Where two branches split. What happened on the first one since then isn't the
+/// second one's work.
+pub fn split(root: &Path, a: &str, b: &str) -> String {
+    let base = git(root, &["merge-base", a, b]).unwrap_or_default();
+    if base.is_empty() {
+        a.to_string()
+    } else {
+        base.trim().to_string()
+    }
+}
+
 /// The top folder of the repo around `dir`, or `dir` itself outside of git.
 pub fn root_of(dir: &Path) -> Result<PathBuf> {
     let dir = dir
@@ -369,6 +410,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wehavethat-repo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("skip")).unwrap();
+        std::fs::create_dir_all(dir.join("nested/.git")).unwrap();
+        std::fs::write(dir.join("nested/c.py"), F).unwrap();
         let run = |args: &[&str]| git(&dir, args).unwrap();
         run(&["init", "-q"]);
         run(&["config", "user.name", "t"]);
@@ -377,7 +420,7 @@ mod tests {
         std::fs::write(dir.join("test_a.py"), F).unwrap();
         std::fs::write(dir.join("skip/b.py"), F).unwrap();
         std::fs::write(dir.join(IGNORE_FILE), "skip/\n").unwrap();
-        run(&["add", "-A"]);
+        run(&["add", "a.py", "test_a.py", "skip"]);
         run(&["commit", "-qm", "one"]);
 
         let mut tree = Tree::default();
@@ -398,12 +441,12 @@ mod tests {
         assert_eq!(since.len(), 2);
         assert!(since[0].old.is_some() && since[1].old.is_none());
 
-        run(&["add", "-A"]);
+        run(&["add", "a.py", "é b.py"]);
         run(&["commit", "-qm", "two"]);
         let now = Tree::at_commit(&dir, "HEAD").unwrap();
         let mut paths: Vec<_> = now.files.keys().collect();
         paths.sort();
-        assert_eq!(paths, ["a.py", "skip/b.py", "é b.py"]);
+        assert_eq!(paths, ["a.py", "é b.py"]);
         assert_eq!(
             changes(&dir, "HEAD~1", Some("HEAD"), &now).unwrap().len(),
             2

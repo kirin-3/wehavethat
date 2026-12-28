@@ -63,7 +63,7 @@ The first time, this downloads the model (EmbeddingGemma 2, 310 MB) and reads ev
 ## Leaving things out
 
 - Tests, very small functions, and functions that only return a value or raise an error are always left out.
-- So is everything git ignores, and every path in a `.wehavethatignore` file, which is written like a `.gitignore`.
+- So is everything git ignores, and every path in a `.wehavethatignore` file in the top folder, which is written like a `.gitignore`.
 - To keep one copy on purpose, write the comment `wehavethat: intended` in or right above it.
 
 ## How it decides
@@ -75,11 +75,11 @@ Two functions are only reported when both of these hold:
 
 Functions in the same file, and functions in languages that can't share code, are never compared.
 
-A function that was only moved or renamed isn't new. Neither is code that came from a `git pull`, `checkout`, `merge` and the like. If two sessions work in one folder and it can't be told which of them made a change, neither hears about it.
+A function that was only moved or renamed in one step isn't new. Neither is code that came from a `git pull`, `checkout`, `merge` and the like, or what you change yourself between two messages. If two sessions work in one folder and it can't be told which of them made a change, neither hears about it.
 
 ## What runs, and where things are
 
-The hooks talk to a small server that keeps the model in memory. It starts with a session and stops after an hour without one. If it isn't there or takes longer than 3 seconds, the agent goes on, and a late answer comes with its next step.
+The hooks talk to a small server that keeps the model in memory. It starts with a session and stops after an hour without anything to do. If it isn't there or takes longer than 3 seconds, the agent goes on, and a late answer comes with its next step.
 
 - The model and the vectors are in `~/.local/share/wehavethat`. Delete that folder to start over.
 - Repos and worktrees share the vectors, so the same code is only read once.

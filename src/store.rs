@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::embed::DIMS;
 use crate::parse::Hash;
@@ -40,10 +40,11 @@ impl Store {
     pub fn get(&mut self, keys: &[Hash]) -> Result<HashMap<Hash, Vector>> {
         let today = today();
         let mut found = HashMap::with_capacity(keys.len());
-        let tx = self.db.transaction()?;
+        let mut old = vec![];
         {
-            let mut select = tx.prepare_cached("SELECT vec, used FROM vectors WHERE key = ?")?;
-            let mut touch = tx.prepare_cached("UPDATE vectors SET used = ? WHERE key = ?")?;
+            let mut select = self
+                .db
+                .prepare_cached("SELECT vec, used FROM vectors WHERE key = ?")?;
             for key in keys {
                 let mut rows = select.query(params![key])?;
                 let Some(row) = rows.next()? else { continue };
@@ -51,26 +52,38 @@ impl Store {
                 if bytes.len() != DIMS * 4 {
                     continue;
                 }
-                let vec = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect();
-                found.insert(*key, vec);
+                let numbers = bytes.as_chunks::<4>().0.iter();
+                found.insert(*key, numbers.map(|b| f32::from_le_bytes(*b)).collect());
                 // Once a week is enough to know what is still in use.
                 if row.get::<_, i64>(1)? < today - 7 {
-                    touch.execute(params![today, key])?;
+                    old.push(key);
                 }
             }
         }
-        tx.commit()?;
+        // If another process is writing right now, the next time is early enough.
+        let _ = self.touch(&old, today);
         Ok(found)
+    }
+
+    fn touch(&mut self, keys: &[&Hash], today: i64) -> rusqlite::Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for key in keys {
+            tx.prepare_cached("UPDATE vectors SET used = ? WHERE key = ?")?
+                .execute(params![today, key])?;
+        }
+        tx.commit()
     }
 
     pub fn put(&mut self, items: &[(Hash, Vector)]) -> Result<()> {
         let today = today();
-        let tx = self.db.transaction()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut insert =
                 tx.prepare_cached("INSERT OR REPLACE INTO vectors VALUES (?, ?, ?)")?;

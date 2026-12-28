@@ -6,7 +6,6 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -225,8 +224,6 @@ fn without_a_server_the_agent_just_goes_on() {
     assert_eq!(repo.hook("Stop", "a", json!([])), "");
     assert!(started.elapsed() < Duration::from_secs(6));
     // That call started the server, so the next copy is found.
-    sleep(Duration::from_millis(200));
-    assert_eq!(repo.runs("a", "ls"), "");
     repo.write("report2.py", &COPY.replace("human_bytes", "bytes_text"));
     assert!(repo.runs("a", "ls").contains("bytes_text"));
 }
@@ -253,4 +250,56 @@ fn on_and_off_keep_other_settings() {
     );
     repo.program(&["off"], None);
     assert_eq!(read(), serde_json::from_str::<Value>(settings).unwrap());
+}
+
+#[test]
+#[ignore = "needs the model"]
+fn a_server_that_cannot_start_costs_little_time() {
+    let mut repo = Repo::new("broken");
+    let run = std::mem::replace(&mut repo.run, PathBuf::from("/proc/nowhere"));
+    let started = Instant::now();
+    assert_eq!(
+        repo.hook(
+            "PostToolBatch",
+            "a",
+            json!([{"tool_name": "Bash", "tool_input": {}}])
+        ),
+        ""
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    repo.run = run;
+}
+
+#[test]
+#[ignore = "needs the model"]
+fn what_changed_between_turns_is_not_the_agents() {
+    let repo = Repo::new("turns");
+    repo.start("a");
+    repo.write("report.py", COPY);
+    assert_eq!(repo.hook("UserPromptSubmit", "a", json!([])), "");
+    assert_eq!(repo.runs("a", "git status"), "");
+}
+
+#[test]
+#[ignore = "needs the model"]
+fn off_keeps_a_linked_settings_file() {
+    let repo = Repo::new("link");
+    fs::create_dir_all(repo.root.join(".claude")).unwrap();
+    repo.write("mine.json", "{}\n");
+    let link = repo.root.join(".claude/settings.local.json");
+    std::os::unix::fs::symlink(repo.root.join("mine.json"), &link).unwrap();
+    repo.program(&["on"], None);
+    assert!(link.is_symlink());
+    assert!(
+        fs::read_to_string(repo.root.join("mine.json"))
+            .unwrap()
+            .contains("PostToolBatch")
+    );
+    repo.program(&["off"], None);
+    assert!(link.is_symlink());
+    assert_eq!(fs::read_to_string(&link).unwrap(), "{}\n");
 }

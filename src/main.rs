@@ -77,6 +77,11 @@ fn main() -> ExitCode {
     }
 }
 
+/// Unlike `println!`, this doesn't mind when the reader has gone, as in `| head`.
+fn print(text: &str) {
+    let _ = std::io::stdout().write_all(text.as_bytes());
+}
+
 fn here() -> Result<std::path::PathBuf> {
     repo::root_of(Path::new("."))
 }
@@ -129,10 +134,14 @@ fn scan(json: bool) -> Result<()> {
     let funcs = eligible(&tree);
     let groups = matcher::scan(&funcs, &embed(&funcs)?);
     if json {
-        println!("{}", report::groups_json(&groups));
+        print(&format!("{}\n", report::groups_json(&groups)));
     } else {
-        report::print_groups(&groups);
-        println!("{} groups in {} functions.", groups.len(), funcs.len());
+        print(&report::groups(&groups));
+        print(&format!(
+            "{} groups in {} functions.\n",
+            groups.len(),
+            funcs.len()
+        ));
     }
     Ok(())
 }
@@ -140,10 +149,11 @@ fn scan(json: bool) -> Result<()> {
 fn check(range: Option<&str>, json: bool) -> Result<()> {
     let root = here()?;
     let (from, to) = match range {
-        None => ("HEAD", None),
+        None => (repo::head(&root)?, None),
         Some(range) => match range.split_once("..") {
             Some((from, to)) if !from.is_empty() && !to.starts_with('.') => {
-                (from, Some(if to.is_empty() { "HEAD" } else { to }))
+                let to = if to.is_empty() { "HEAD" } else { to };
+                (repo::split(&root, from, to), Some(to))
             }
             _ => bail!("write the range as A..B, like main..my-branch"),
         },
@@ -155,7 +165,7 @@ fn check(range: Option<&str>, json: bool) -> Result<()> {
             tree.refresh(&root);
         }
     }
-    let changes = repo::changes(&root, from, to, &tree)?;
+    let changes = repo::changes(&root, &from, to, &tree)?;
     let mut fresh = repo::fresh(&changes);
     fresh.retain(|f| matcher::eligible(&f.func));
     let funcs = eligible(&tree);
@@ -167,14 +177,14 @@ fn check(range: Option<&str>, json: bool) -> Result<()> {
         matcher::find(&fresh, &funcs, &vectors)
     };
     if json {
-        println!("{}", report::matches_json(&matches));
+        print(&format!("{}\n", report::matches_json(&matches)));
     } else {
-        report::print_matches(&matches);
-        println!(
-            "{} of {} new functions look like an existing one.",
+        print(&report::matches(&matches));
+        print(&format!(
+            "{} of {} new functions look like an existing one.\n",
             matches.len(),
             fresh.len()
-        );
+        ));
     }
     Ok(())
 }

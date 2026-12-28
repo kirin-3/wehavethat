@@ -7,8 +7,10 @@ use crate::parse::Func;
 
 /// Longer functions are cut, because the agent can open the file.
 const MAX_LINES: usize = 40;
-/// More pairs than this at once would bury the ones that matter.
-const MAX_PAIRS: usize = 3;
+const MAX_CHARS: usize = 2_000;
+/// More than this many pairs are only named, and more than the second number only counted.
+const SHOWN: usize = 3;
+const NAMED: usize = 10;
 
 fn place(func: &Func) -> String {
     let dot = if func.owner.is_empty() { "" } else { "." };
@@ -24,39 +26,59 @@ pub fn message(matches: &[Match]) -> Option<String> {
         return None;
     }
     let mut out = String::from("wehavethat: this repo may already have what you just wrote.\n");
-    for m in matches.iter().take(MAX_PAIRS) {
+    for m in matches.iter().take(SHOWN) {
         out += &format!("\nNew: {}\nExisting: {}\n", place(&m.func), place(&m.like));
-        let lines: Vec<_> = m.like.code.lines().collect();
-        out += &format!("```\n{}\n", lines[..lines.len().min(MAX_LINES)].join("\n"));
-        if lines.len() > MAX_LINES {
-            out += &format!("... {} more lines\n", lines.len() - MAX_LINES);
-        }
-        out += "```\n";
+        out += &format!("```\n{}\n```\n", excerpt(&m.like.code));
+    }
+    if matches.len() > SHOWN {
+        out += "\nAlso:\n";
+    }
+    for m in matches.iter().take(NAMED).skip(SHOWN) {
+        out += &format!("{} is like {}\n", place(&m.func), place(&m.like));
+    }
+    if matches.len() > NAMED {
+        out += &format!("and {} more.\n", matches.len() - NAMED);
     }
     out += "\nIf the existing function does the same job, use it instead of a second copy, and \
             move it somewhere shared if you have to. If it doesn't, carry on.";
     Some(out)
 }
 
-pub fn print_matches(matches: &[Match]) {
-    for m in matches {
-        println!(
-            "{}\n  like {}  {:.2}\n",
+fn excerpt(code: &str) -> String {
+    let mut out = String::new();
+    let all = code.lines().count();
+    for (n, line) in code.lines().enumerate() {
+        if n == MAX_LINES || out.len() + line.len() > MAX_CHARS {
+            return out + &format!("... {} more lines", all - n);
+        }
+        out += line;
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
+
+pub fn matches(matches: &[Match]) -> String {
+    let one = |m: &Match| {
+        format!(
+            "{}\n  is like {}  {:.2}\n\n",
             place(&m.func),
             place(&m.like),
             m.score
-        );
-    }
+        )
+    };
+    matches.iter().map(one).collect()
 }
 
-pub fn print_groups(groups: &[Group]) {
+pub fn groups(groups: &[Group]) -> String {
+    let mut out = String::new();
     for group in groups {
-        println!("{:.2}", group.score);
+        out += &format!("{:.2}\n", group.score);
         for func in &group.funcs {
-            println!("  {}", place(func));
+            out += &format!("  {}\n", place(func));
         }
-        println!();
+        out.push('\n');
     }
+    out
 }
 
 fn func_json(func: &Func) -> Value {
