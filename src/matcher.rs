@@ -54,7 +54,9 @@ pub fn find(fresh: &[Fresh], all: &[Arc<Func>], vectors: &Vectors) -> Vec<Match>
             .filter_map(|other| {
                 let score = compare(func, other, vectors)?;
                 // It was like that before this change, so it's no news.
-                let known = before.as_ref().is_some_and(|b| compare(b, other, vectors).is_some());
+                let known = before
+                    .as_ref()
+                    .is_some_and(|b| compare(b, other, vectors).is_some());
                 (!known).then_some((score, other))
             })
             .max_by(|a, b| a.0.total_cmp(&b.0));
@@ -93,7 +95,10 @@ pub struct Group {
 
 /// Compares every function with every other one. The surest groups come first.
 pub fn scan(all: &[Arc<Func>], vectors: &Vectors) -> Vec<Group> {
-    let all: Vec<_> = all.iter().filter_map(|f| Some((f, vectors.get(&f.key)?))).collect();
+    let all: Vec<_> = all
+        .iter()
+        .filter_map(|f| Some((f, vectors.get(&f.key)?)))
+        .collect();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut pairs: Vec<(usize, usize, f32)> = std::thread::scope(|scope| {
         let all = &all;
@@ -113,7 +118,10 @@ pub fn scan(all: &[Arc<Func>], vectors: &Vectors) -> Vec<Group> {
                 })
             })
             .collect();
-        workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect()
     });
     pairs.sort_by(|a, b| b.2.total_cmp(&a.2).then((a.0, a.1).cmp(&(b.0, b.1))));
     let close: HashSet<(usize, usize)> = pairs.iter().map(|p| (p.0, p.1)).collect();
@@ -133,7 +141,9 @@ pub fn scan(all: &[Arc<Func>], vectors: &Vectors) -> Vec<Group> {
         };
         // Close to one member isn't enough, or a chain of small steps joins everything.
         let members = &mut groups[group].0;
-        let fits = members.iter().filter(|m| close.contains(&(new.min(**m), new.max(**m))));
+        let fits = members
+            .iter()
+            .filter(|m| close.contains(&(new.min(**m), new.max(**m))));
         if fits.count() * 2 > members.len() {
             members.push(new);
             group_of.insert(new, group);

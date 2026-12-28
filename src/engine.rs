@@ -53,7 +53,11 @@ impl Engine {
         self.load_model()?;
         let texts: Vec<&str> = funcs.iter().map(|f| f.code.as_str()).collect();
         let done = self.model.as_mut().unwrap().embed_some(&texts)?;
-        let done: Vec<_> = funcs.iter().map(|f| f.key).zip(done.into_iter().map(Vector::from)).collect();
+        let done: Vec<_> = funcs
+            .iter()
+            .map(|f| f.key)
+            .zip(done.into_iter().map(Vector::from))
+            .collect();
         self.store.put(&done)?;
         let count = done.len();
         vectors.extend(done);
@@ -125,7 +129,10 @@ pub fn fetch_model() -> Result<()> {
         .arg(MODEL_URL)
         .status()
         .context("could not run curl")?;
-    ensure!(status.success(), "the download failed; run this again to carry on with it");
+    ensure!(
+        status.success(),
+        "the download failed; run this again to carry on with it"
+    );
     if sha256(&part)? != MODEL_SHA256 {
         fs::remove_file(&part)?;
         bail!("the downloaded model is damaged; run this again to get a new copy");
@@ -145,5 +152,9 @@ fn sha256(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }

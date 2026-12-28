@@ -12,7 +12,10 @@ const MAX_PAIRS: usize = 3;
 
 fn place(func: &Func) -> String {
     let dot = if func.owner.is_empty() { "" } else { "." };
-    format!("{}{dot}{} ({}:{})", func.owner, func.name, func.path, func.line)
+    format!(
+        "{}{dot}{} ({}:{})",
+        func.owner, func.name, func.path, func.line
+    )
 }
 
 /// The text for the agent, or `None` if there is nothing to say.
@@ -37,7 +40,12 @@ pub fn message(matches: &[Match]) -> Option<String> {
 
 pub fn print_matches(matches: &[Match]) {
     for m in matches {
-        println!("{}\n  like {}  {:.2}\n", place(&m.func), place(&m.like), m.score);
+        println!(
+            "{}\n  like {}  {:.2}\n",
+            place(&m.func),
+            place(&m.like),
+            m.score
+        );
     }
 }
 
@@ -64,8 +72,6 @@ pub fn matches_json(matches: &[Match]) -> Value {
 }
 
 pub fn groups_json(groups: &[Group]) -> Value {
-    let one = |g: &Group| {
-        json!({"score": g.score, "functions": g.funcs.iter().map(|f| func_json(f)).collect::<Value>()})
-    };
+    let one = |g: &Group| json!({"score": g.score, "functions": g.funcs.iter().map(|f| func_json(f)).collect::<Value>()});
     groups.iter().map(one).collect()
 }

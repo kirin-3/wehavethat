@@ -82,7 +82,10 @@ fn here() -> Result<std::path::PathBuf> {
 }
 
 fn eligible(tree: &Tree) -> Vec<Arc<Func>> {
-    tree.funcs().filter(|f| matcher::eligible(f)).cloned().collect()
+    tree.funcs()
+        .filter(|f| matcher::eligible(f))
+        .cloned()
+        .collect()
 }
 
 /// Gives every function a vector, and shows how far it is.
@@ -101,7 +104,10 @@ fn embed(funcs: &[Arc<Func>]) -> Result<Vectors> {
         }
         if done == all {
             let end = if terminal { "\n" } else { "" };
-            eprintln!("{end}Read {all} new functions in {:.0?}.", started.elapsed());
+            eprintln!(
+                "{end}Read {all} new functions in {:.0?}.",
+                started.elapsed()
+            );
         }
     })?;
     engine.drop_unused()?;
@@ -164,7 +170,11 @@ fn check(range: Option<&str>, json: bool) -> Result<()> {
         println!("{}", report::matches_json(&matches));
     } else {
         report::print_matches(&matches);
-        println!("{} of {} new functions look like an existing one.", matches.len(), fresh.len());
+        println!(
+            "{} of {} new functions look like an existing one.",
+            matches.len(),
+            fresh.len()
+        );
     }
     Ok(())
 }

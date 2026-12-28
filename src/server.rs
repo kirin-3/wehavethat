@@ -210,7 +210,12 @@ impl Server {
             let mut fresh = repo::fresh(&changes);
             fresh.retain(|f| matcher::eligible(&f.func));
             fresh.truncate(MAX_FRESH);
-            let all: Vec<_> = repo.tree.funcs().filter(|f| matcher::eligible(f)).cloned().collect();
+            let all: Vec<_> = repo
+                .tree
+                .funcs()
+                .filter(|f| matcher::eligible(f))
+                .cloned()
+                .collect();
             repo.session(request).running += 1;
             (fresh, all)
         };
@@ -236,7 +241,9 @@ impl Server {
         if fresh.is_empty() {
             return Ok(vec![]);
         }
-        let needed = fresh.iter().flat_map(|f| [Some(&f.func), f.before.as_ref()]);
+        let needed = fresh
+            .iter()
+            .flat_map(|f| [Some(&f.func), f.before.as_ref()]);
         let needed: Vec<_> = needed.flatten().cloned().collect();
         let mut vectors = Vectors::new();
         self.urgent.fetch_add(1, Ordering::SeqCst);
@@ -272,7 +279,11 @@ impl Server {
         std::thread::spawn(move || {
             let funcs: Vec<_> = {
                 let repo = lock(&repo);
-                repo.tree.funcs().filter(|f| matcher::eligible(f)).cloned().collect()
+                repo.tree
+                    .funcs()
+                    .filter(|f| matcher::eligible(f))
+                    .cloned()
+                    .collect()
             };
             let mut todo = engine::missing(funcs.into_iter(), &lock(&server.vectors));
             let Ok(found) = lock(&server.engine).stored(todo.iter()) else {
@@ -303,12 +314,15 @@ impl Server {
 
 impl Repo {
     fn session(&mut self, request: &Request) -> &mut Session {
-        let session = self.sessions.entry(request.session.clone()).or_insert_with(|| Session {
-            seen: Instant::now(),
-            shown: HashSet::new(),
-            waiting: vec![],
-            running: 0,
-        });
+        let session = self
+            .sessions
+            .entry(request.session.clone())
+            .or_insert_with(|| Session {
+                seen: Instant::now(),
+                shown: HashSet::new(),
+                waiting: vec![],
+                running: 0,
+            });
         session.seen = Instant::now();
         session
     }
@@ -376,16 +390,34 @@ impl Repo {
 /// Whether a command makes git replace files with other versions of them. That code was
 /// written before.
 fn switches_code(command: &str) -> bool {
-    let words = command.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'));
-    let mut after_git = false;
-    for word in words.filter(|w| !w.is_empty()) {
-        after_git |= word == "git" || word == "gh";
-        let switches = matches!(
-            word,
-            "checkout" | "switch" | "pull" | "merge" | "rebase" | "reset" | "stash" | "restore"
-                | "cherry-pick" | "revert" | "am"
-        );
-        if after_git && switches {
+    let trim = |w: &'_ str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    let mut words = command.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let program = trim(word.rsplit('/').next().unwrap_or(word));
+        if program != "git" && program != "gh" {
+            continue;
+        }
+        // `git -C folder -c name=value checkout`, `gh pr checkout`
+        while let Some(option) = words.next_if(|w| w.starts_with('-') || trim(w) == "pr") {
+            if matches!(option, "-C" | "-c") {
+                words.next();
+            }
+        }
+        let action = words.peek().map(|w| trim(w)).unwrap_or_default();
+        let switches = [
+            "checkout",
+            "switch",
+            "pull",
+            "merge",
+            "rebase",
+            "reset",
+            "stash",
+            "restore",
+            "cherry-pick",
+            "revert",
+            "am",
+        ];
+        if switches.contains(&action.as_str()) {
             return true;
         }
     }
@@ -394,7 +426,9 @@ fn switches_code(command: &str) -> bool {
 
 /// Changes whenever the program is built again.
 pub fn build_id() -> String {
-    let built = std::env::current_exe().and_then(std::fs::metadata).and_then(|m| m.modified());
+    let built = std::env::current_exe()
+        .and_then(std::fs::metadata)
+        .and_then(|m| m.modified());
     format!("{} {:?}", env!("CARGO_PKG_VERSION"), built.ok())
 }
 
@@ -435,4 +469,147 @@ pub fn start() -> Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Folder(PathBuf, Repo);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("wehavethat-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let repo = Repo {
+                tree: Tree::default(),
+                sessions: HashMap::new(),
+                unclaimed: BTreeMap::new(),
+            };
+            let mut folder = Self(dir, repo);
+            folder.write("old.py", 0);
+            folder
+        }
+
+        /// Writes a function that no other number gives.
+        fn write(&mut self, file: &str, n: usize) {
+            let src = format!("def f(x):\n    return g(x) + {}\n", "9".repeat(n + 1));
+            std::fs::write(self.0.join(file), src).unwrap();
+        }
+
+        fn request(&self, session: &str) -> Request {
+            Request {
+                build: String::new(),
+                event: Event::Batch,
+                session: session.into(),
+                root: self.0.clone(),
+                edited: vec![],
+                commands: vec![],
+                may_edit: false,
+            }
+        }
+
+        fn start(&mut self, session: &str) {
+            let request = self.request(session);
+            self.1.start(&request);
+        }
+
+        fn reads(&mut self, session: &str) -> Vec<String> {
+            let request = self.request(session);
+            self.claim(request)
+        }
+
+        fn edits(&mut self, session: &str, file: &str) -> Vec<String> {
+            let mut request = self.request(session);
+            request.edited.push(self.0.join(file));
+            request.may_edit = true;
+            self.claim(request)
+        }
+
+        fn runs(&mut self, session: &str, command: &str) -> Vec<String> {
+            let mut request = self.request(session);
+            request.commands.push(command.into());
+            request.may_edit = true;
+            self.claim(request)
+        }
+
+        fn claim(&mut self, request: Request) -> Vec<String> {
+            self.1.claim(&request).into_iter().map(|c| c.path).collect()
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_session_alone_gets_every_change_its_tools_made() {
+        let mut f = Folder::new("alone");
+        f.start("a");
+        assert!(f.runs("a", "ls").is_empty());
+        f.write("new.py", 1);
+        assert_eq!(f.runs("a", "python gen.py"), ["new.py"]);
+        assert!(f.runs("a", "ls").is_empty());
+        f.write("new.py", 2);
+        assert_eq!(f.edits("a", "new.py"), ["new.py"]);
+    }
+
+    #[test]
+    fn what_the_user_edits_by_hand_is_not_the_agents() {
+        let mut f = Folder::new("user");
+        f.start("a");
+        f.write("mine.py", 1);
+        assert!(f.reads("a").is_empty());
+        assert!(f.runs("a", "ls").is_empty());
+    }
+
+    #[test]
+    fn two_sessions_only_get_their_own() {
+        let mut f = Folder::new("two");
+        f.start("a");
+        f.write("early.py", 1);
+        f.start("b");
+        f.write("b.py", 2);
+        // It can't be told who made these, so nobody hears about them.
+        assert!(f.runs("a", "make").is_empty());
+        assert_eq!(f.edits("b", "b.py"), ["b.py"]);
+        assert_eq!(f.runs("a", "sed -i s/x/y/ early.py"), ["early.py"]);
+        assert!(f.edits("b", "early.py").is_empty());
+        // Once b is gone, what is left over isn't pinned on a.
+        f.write("late.py", 3);
+        assert!(f.runs("a", "make").is_empty());
+        f.1.sessions.remove("b");
+        f.1.unclaimed.clear();
+        assert!(f.runs("a", "make").is_empty());
+    }
+
+    #[test]
+    fn code_from_git_is_not_new() {
+        let mut f = Folder::new("git");
+        f.start("a");
+        f.write("pulled.py", 1);
+        assert!(f.runs("a", "cd x && git pull --rebase").is_empty());
+        assert!(f.runs("a", "ls").is_empty());
+        f.write("made.py", 2);
+        assert_eq!(
+            f.runs("a", "cat > made.py; git add -A; git commit -m x"),
+            ["made.py"]
+        );
+    }
+
+    #[test]
+    fn git_commands() {
+        assert!(switches_code("git -C /x checkout main"));
+        assert!(switches_code("npm i && git stash pop"));
+        assert!(switches_code("(git -c a.b=c pull)"));
+        assert!(switches_code("gh pr checkout 5"));
+        assert!(!switches_code("git commit -m 'merge the two lists'"));
+        assert!(!switches_code("git status; ./reset.sh"));
+        assert!(!switches_code("npm run merge"));
+        assert!(!switches_code("git apply fix.patch"));
+    }
 }

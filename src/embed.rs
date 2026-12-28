@@ -65,7 +65,10 @@ impl Embedder {
             while !text.is_char_boundary(cut) {
                 cut -= 1;
             }
-            let mut tokens = self.model.vocab().tokenize(&text.as_bytes()[..cut], true, false);
+            let mut tokens = self
+                .model
+                .vocab()
+                .tokenize(&text.as_bytes()[..cut], true, false);
             if tokens.len() > MAX_TOKENS {
                 let last = *tokens.last().unwrap();
                 tokens.truncate(MAX_TOKENS - 1);
@@ -93,10 +96,17 @@ impl Embedder {
 
 /// Keeps the first dimensions, which this model is trained for, and scales to length 1.
 fn shorten(full: &[f32]) -> Result<Vec<f32>> {
-    ensure!(full.len() >= DIMS, "the model gives only {} dimensions", full.len());
+    ensure!(
+        full.len() >= DIMS,
+        "the model gives only {} dimensions",
+        full.len()
+    );
     let head = &full[..DIMS];
     let len = head.iter().map(|x| x * x).sum::<f32>().sqrt();
-    ensure!(len.is_finite() && len > 0.0, "the model gave an unusable vector");
+    ensure!(
+        len.is_finite() && len > 0.0,
+        "the model gave an unusable vector"
+    );
     Ok(head.iter().map(|x| x / len).collect())
 }
 

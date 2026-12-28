@@ -74,9 +74,12 @@ pub fn is_source(path: &str) -> bool {
 pub fn is_test_path(path: &str) -> bool {
     let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
     let stem = file.split('.').next().unwrap_or(file);
-    dir.split('/')
-        .any(|d| matches!(d, "test" | "tests" | "__tests__" | "e2e" | "testdata" | "fixtures"))
-        || stem.starts_with("test_")
+    dir.split('/').any(|d| {
+        matches!(
+            d,
+            "test" | "tests" | "__tests__" | "e2e" | "testdata" | "fixtures"
+        )
+    }) || stem.starts_with("test_")
         || stem.ends_with("_test")
         || stem == "conftest"
         || file.contains(".test.")
@@ -95,11 +98,18 @@ pub fn parse(path: &str, src: &str) -> Vec<Func> {
     if let Lang::Vue = lang {
         for script in vue_scripts(src) {
             let lines = src[..script.start].matches('\n').count();
-            parse_part(&path, &src[script.start..script.end], script.lang, lines, &mut out);
+            parse_part(
+                &path,
+                &src[script.start..script.end],
+                script.lang,
+                lines,
+                &mut out,
+            );
         }
     } else {
         parse_part(&path, src, lang, 0, &mut out);
     }
+    out.sort_by_key(|f| (f.line, f.end));
     out
 }
 
@@ -122,18 +132,21 @@ fn vue_scripts(src: &str) -> Vec<Script> {
             continue;
         }
         let mut quote = None;
-        let Some(tag_end) = src[pos..].char_indices().find_map(|(n, c)| match (quote, c) {
-            (None, '>') => Some(pos + n),
-            (None, '"' | '\'') => {
-                quote = Some(c);
-                None
-            }
-            (Some(q), c) if q == c => {
-                quote = None;
-                None
-            }
-            _ => None,
-        }) else {
+        let Some(tag_end) = src[pos..]
+            .char_indices()
+            .find_map(|(n, c)| match (quote, c) {
+                (None, '>') => Some(pos + n),
+                (None, '"' | '\'') => {
+                    quote = Some(c);
+                    None
+                }
+                (Some(q), c) if q == c => {
+                    quote = None;
+                    None
+                }
+                _ => None,
+            })
+        else {
             break;
         };
         let attrs = &src[pos..tag_end];
@@ -164,12 +177,17 @@ fn parse_part(path: &Arc<str>, src: &str, lang: Lang, line0: usize, out: &mut Ve
     let (language, group): (Language, _) = match lang {
         Lang::Python => (tree_sitter_python::LANGUAGE.into(), Group::Python),
         Lang::Js | Lang::Vue => (tree_sitter_javascript::LANGUAGE.into(), Group::Js),
-        Lang::Ts => (tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), Group::Js),
+        Lang::Ts => (
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Group::Js,
+        ),
         Lang::Tsx => (tree_sitter_typescript::LANGUAGE_TSX.into(), Group::Js),
         Lang::Rust => (tree_sitter_rust::LANGUAGE.into(), Group::Rust),
     };
     let mut parser = Parser::new();
-    parser.set_language(&language).expect("grammar matches the parser");
+    parser
+        .set_language(&language)
+        .expect("grammar matches the parser");
     let Some(tree) = parser.parse(src, None) else {
         return;
     };
@@ -207,7 +225,8 @@ struct Around<'t> {
 /// `const f = …`, `f: …`, `x.f = …` or a class field.
 #[derive(Clone, Copy)]
 struct NamedBy<'t> {
-    name: Node<'t>,
+    /// Missing in `export default () => …`.
+    name: Option<Node<'t>>,
     whole: Node<'t>,
     /// The function is an argument, as in `const f = computed(() => …)`.
     in_call: bool,
@@ -228,7 +247,10 @@ impl Walk<'_> {
         while let Some((node, around)) = stack.pop() {
             let mut owner = around.owner.clone();
             match node.kind() {
-                "class_definition" | "class_declaration" | "class" | "trait_item"
+                "class_definition"
+                | "class_declaration"
+                | "class"
+                | "trait_item"
                 | "abstract_class_declaration" => {
                     if let Some(name) = node.child_by_field_name("name") {
                         owner = self.text(name).into();
@@ -261,6 +283,7 @@ impl Walk<'_> {
                     | "call_expression"
                     | "arguments"
             );
+            let from = stack.len();
             let mut intended = false;
             let mut test = around.test;
             let mut first = true;
@@ -290,6 +313,8 @@ impl Walk<'_> {
                 }
                 more = cursor.goto_next_sibling();
             }
+            // The first child is up next, which keeps the functions in order.
+            stack[from..].reverse();
         }
     }
 
@@ -308,7 +333,7 @@ impl Walk<'_> {
             | "method_definition" => (node.child_by_field_name("name"), node),
             "arrow_function" | "function_expression" | "generator_function" => {
                 match around.named_by {
-                    Some(by) => (Some(by.name), by.whole),
+                    Some(by) => (by.name, by.whole),
                     None => return false,
                 }
             }
@@ -377,7 +402,7 @@ fn named_by<'t>(
 ) -> Option<NamedBy<'t>> {
     let new = |name_field: &str| {
         Some(NamedBy {
-            name: node.child_by_field_name(name_field)?,
+            name: node.child_by_field_name(name_field),
             whole: node,
             in_call: false,
         })
@@ -387,13 +412,17 @@ fn named_by<'t>(
         ("field_definition", Some("value")) => new("property"),
         ("pair", Some("value")) => new("key"),
         ("assignment_expression", Some("right")) => new("left"),
+        ("export_statement", Some("value")) => new("name"),
         ("parenthesized_expression" | "as_expression" | "satisfies_expression", _) => {
             around.named_by
         }
         ("call_expression", Some("arguments")) => around
             .named_by
             .filter(|by| !by.in_call && by.whole.kind() != "pair")
-            .map(|by| NamedBy { in_call: true, ..by }),
+            .map(|by| NamedBy {
+                in_call: true,
+                ..by
+            }),
         ("arguments", _) if first => around.named_by.filter(|by| by.in_call),
         _ => None,
     }
@@ -433,8 +462,19 @@ fn is_stub(body: Node, docstring: Option<Node>) -> bool {
 }
 
 fn does_something(node: Node) -> bool {
-    let kind = node.kind();
-    if kind.contains("call")
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if is_work(node.kind()) {
+            return true;
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    false
+}
+
+fn is_work(kind: &str) -> bool {
+    kind.contains("call")
         || kind.contains("binary")
         || kind.contains("comparison")
         || kind.contains("boolean_operator")
@@ -456,11 +496,6 @@ fn does_something(node: Node) -> bool {
                 | "with_statement"
                 | "new_expression"
         )
-    {
-        return true;
-    }
-    let mut cursor = node.walk();
-    node.children(&mut cursor).any(does_something)
 }
 
 /// The source of a node without the indentation its first line has.
@@ -480,4 +515,237 @@ fn dedent(src: &str, node: Node) -> String {
         .map(|l| l.strip_prefix(indent.as_str()).unwrap_or(l))
         .collect();
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(path: &str, src: &str) -> Vec<String> {
+        let mut funcs = parse(path, src);
+        funcs.sort_by_key(|f| f.line);
+        funcs
+            .iter()
+            .map(|f| format!("{}:{}", f.name, f.line))
+            .collect()
+    }
+
+    fn one(path: &str, src: &str) -> Func {
+        let mut funcs = parse(path, src);
+        assert_eq!(funcs.len(), 1, "{funcs:?}");
+        funcs.pop().unwrap()
+    }
+
+    #[test]
+    fn python() {
+        let src = "\
+class Store:
+    @property
+    def size(self):
+        return self.a + 1
+
+async def load(x):
+    def inner():
+        return x + 1
+    return inner
+";
+        assert_eq!(names("a.py", src), ["size:3", "load:6", "inner:7"]);
+        let funcs = parse("a.py", src);
+        assert_eq!(
+            funcs.iter().find(|f| f.name == "size").unwrap().owner,
+            "Store"
+        );
+        assert_eq!(funcs.iter().find(|f| f.name == "inner").unwrap().owner, "");
+    }
+
+    #[test]
+    fn javascript_forms() {
+        let src = "\
+export const a = (x) => x + 1
+function b() { return a(1) }
+const c = computed(() => b() + 1)
+class K { m() { return 1 + 1 }
+  f = () => this.m() }
+module.exports.d = function () { return b() }
+const o = { e: () => b(), g() { return b() } }
+items.map((x) => x + 1)
+const h = run(1, () => b())
+export default function () { return b() }
+";
+        let expected = [
+            "a:1",
+            "b:2",
+            "c:3",
+            "m:4",
+            "f:5",
+            "module.exports.d:6",
+            "e:7",
+            "g:7",
+            "default:10",
+        ];
+        assert_eq!(names("a.js", src), expected);
+        assert_eq!(names("a.ts", src), expected);
+        assert_eq!(names("a.tsx", src), expected);
+    }
+
+    #[test]
+    fn rust_tests_are_marked() {
+        let src = "\
+impl Repo { fn a(&self) -> u8 { self.b + 1 } }
+trait T { fn sig(&self); }
+#[test]
+fn t() { a() }
+fn plain() { a() }
+#[cfg(test)]
+mod tests { fn helper() { a() } }
+#[cfg(not(test))]
+fn real() { a() }
+";
+        let funcs = parse("a.rs", src);
+        let tests: Vec<_> = funcs
+            .iter()
+            .filter(|f| f.test)
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(tests, ["t", "helper"]);
+        assert_eq!(
+            names("a.rs", src),
+            ["a:1", "t:4", "plain:5", "helper:7", "real:9"]
+        );
+        assert_eq!(funcs.iter().find(|f| f.name == "a").unwrap().owner, "Repo");
+    }
+
+    #[test]
+    fn vue_scripts_keep_their_line_numbers() {
+        let src = "\
+<template>
+  <p v-if=\"a > b\">{{ size(1) }}</p>
+</template>
+
+<script lang=\"ts\">
+export function first(a: number): number { return a + 1 }
+</script>
+<script setup lang=\"ts\" generic=\"T extends Record<string, string>\">
+const size = (bytes: number): string => {
+  return `${bytes + 1} B`
+}
+</script>
+<style>p { color: red }</style>
+";
+        assert_eq!(names("a.vue", src), ["first:6", "size:9"]);
+        assert!(names("a.vue", "<template><p/></template>").is_empty());
+        assert!(
+            names(
+                "a.vue",
+                "<script src=\"./x.js\" />\n<script>\nfunction f() { g() }"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn body_ignores_name_comments_and_layout() {
+        let a = one(
+            "a.py",
+            "def f(x):\n    \"\"\"Doc.\"\"\"\n    # why\n    return x + 1\n",
+        );
+        assert_eq!(a.tokens, 10);
+        let c = one("a.py", "def g(x):\n    return x + 1\n");
+        let d = one("a.py", "def g(x):\n    return x + 2\n");
+        assert_eq!(a.body, c.body);
+        assert_ne!(c.body, d.body);
+        assert_ne!(a.key, c.key);
+    }
+
+    #[test]
+    fn stubs() {
+        for src in [
+            "def f(self):\n    pass\n",
+            "def f(self):\n    \"\"\"Doc.\"\"\"\n",
+            "def f(self):\n    raise NotImplementedError('x')\n",
+            "def f(self):\n    return self.name\n",
+        ] {
+            assert!(one("a.py", src).stub, "{src}");
+        }
+        assert!(!one("a.py", "def f(a):\n    return g(a)\n").stub);
+        assert!(one("a.ts", "const f = () => {}").stub);
+        assert!(one("a.ts", "const f = () => name").stub);
+        assert!(!one("a.ts", "const f = (n) => `${n} B`").stub);
+        assert!(!one("a.rs", "fn f(a: u8) -> u8 { a + 1 }").stub);
+    }
+
+    #[test]
+    fn intended_copies() {
+        let above =
+            "// wehavethat: intended\nexport const f = (a) => g(a)\nconst h = (a) => g(a)\n";
+        let funcs = parse("a.js", above);
+        let marked: Vec<_> = funcs
+            .iter()
+            .filter(|f| f.intended)
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(marked, ["f"]);
+        assert!(
+            one(
+                "a.py",
+                "def f(a):\n    # wehavethat: intended\n    return g(a)\n"
+            )
+            .intended
+        );
+        assert!(
+            one(
+                "a.py",
+                "# wehavethat: intended\n@cache\ndef f(a):\n    return g(a)\n"
+            )
+            .intended
+        );
+        assert!(
+            one(
+                "a.rs",
+                "// wehavethat: intended\n#[inline]\nfn f(a: u8) { g(a) }"
+            )
+            .intended
+        );
+    }
+
+    #[test]
+    fn code_is_dedented() {
+        let f = &parse(
+            "a.py",
+            "class A:\n    def f(self):\n        return g(\n            1)\n",
+        )[0];
+        assert_eq!(f.code, "def f(self):\n    return g(\n        1)");
+        assert_eq!((f.line, f.end), (2, 4));
+    }
+
+    #[test]
+    fn test_paths() {
+        for path in [
+            "tests/a.py",
+            "src/test_a.py",
+            "ui/a.test.ts",
+            "a/__tests__/b.js",
+            "conftest.py",
+        ] {
+            assert!(is_test_path(path), "{path}");
+        }
+        for path in [
+            "src/latest.py",
+            "src/contest.ts",
+            "testing/a.py",
+            "src/attest.rs",
+        ] {
+            assert!(!is_test_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn deep_nesting_does_not_overflow() {
+        let src = format!(
+            "function f() {{ return {}1{} }}",
+            "[".repeat(20_000),
+            "]".repeat(20_000)
+        );
+        parse("a.js", &src);
+    }
 }

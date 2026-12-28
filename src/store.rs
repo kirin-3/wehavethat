@@ -23,8 +23,8 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path)
-            .with_context(|| format!("could not open {}", path.display()))?;
+        let db =
+            Connection::open(path).with_context(|| format!("could not open {}", path.display()))?;
         db.busy_timeout(Duration::from_secs(10))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;

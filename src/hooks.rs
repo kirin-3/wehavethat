@@ -29,9 +29,13 @@ pub fn on(root: &Path) -> Result<()> {
     let mut settings = read(&path)?;
     remove(&mut settings);
     let exe = std::env::current_exe()?;
-    let exe = exe.to_str().context("the path of this program isn't valid text")?;
+    let exe = exe
+        .to_str()
+        .context("the path of this program isn't valid text")?;
     let hooks = settings.entry("hooks").or_insert_with(|| json!({}));
-    let hooks = hooks.as_object_mut().context("\"hooks\" in the settings is not an object")?;
+    let hooks = hooks
+        .as_object_mut()
+        .context("\"hooks\" in the settings is not an object")?;
     for (event, timeout, wait) in EVENTS {
         let mut hook = json!({
             "type": "command", "command": exe, "args": ["hook"], "timeout": timeout,
@@ -40,7 +44,9 @@ pub fn on(root: &Path) -> Result<()> {
             hook["async"] = json!(true);
         }
         let entries = hooks.entry(event).or_insert_with(|| json!([]));
-        let entries = entries.as_array_mut().context("a hook in the settings is not a list")?;
+        let entries = entries
+            .as_array_mut()
+            .context("a hook in the settings is not a list")?;
         entries.push(json!({"hooks": [hook]}));
     }
     write(&path, &settings)?;
@@ -111,7 +117,9 @@ fn remove(settings: &mut Map<String, Value>) -> bool {
 
 fn is_ours(hook: &Value) -> bool {
     let command = hook["command"].as_str().unwrap_or("");
-    Path::new(command).file_stem().is_some_and(|name| name == "wehavethat")
+    Path::new(command)
+        .file_stem()
+        .is_some_and(|name| name == "wehavethat")
         && hook["args"] == json!(["hook"])
 }
 
@@ -142,16 +150,23 @@ pub fn run() -> Result<()> {
     };
     for call in input["tool_calls"].as_array().into_iter().flatten() {
         let tool = call["tool_name"].as_str().unwrap_or("");
-        if matches!(tool, "Read" | "Grep" | "Glob" | "WebFetch" | "WebSearch" | "ToolSearch") {
+        if matches!(
+            tool,
+            "Read" | "Grep" | "Glob" | "WebFetch" | "WebSearch" | "ToolSearch"
+        ) {
             continue;
         }
         request.may_edit = true;
         let input = &call["tool_input"];
         if let Some(path) = input["file_path"].as_str() {
             let path = Path::new(path);
-            request.edited.push(path.canonicalize().unwrap_or(path.to_path_buf()));
+            request
+                .edited
+                .push(path.canonicalize().unwrap_or(path.to_path_buf()));
         }
-        request.commands.extend(input["command"].as_str().map(String::from));
+        request
+            .commands
+            .extend(input["command"].as_str().map(String::from));
     }
     let mut response = server::ask(&request, Duration::from_secs(patience));
     if response.is_none() && matches!(event, Event::Start | Event::Batch) {
@@ -195,4 +210,41 @@ fn git_dir(root: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(git).ok()?;
     let dir = root.join(text.strip_prefix("gitdir:")?.trim());
     dir.parent()?.parent()?.canonicalize().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ours() -> Value {
+        json!({"type": "command", "command": "/usr/bin/wehavethat", "args": ["hook"]})
+    }
+
+    #[test]
+    fn removing_leaves_other_hooks() {
+        let theirs = json!({"type": "command", "command": "prettier"});
+        let mut settings = json!({
+            "model": "opus",
+            "hooks": {
+                "Stop": [{"hooks": [ours()]}],
+                "PostToolBatch": [{"hooks": [theirs, ours()]}, {"hooks": [ours()]}],
+            },
+        });
+        let settings = settings.as_object_mut().unwrap();
+        assert!(remove(settings));
+        assert_eq!(
+            settings["hooks"],
+            json!({"PostToolBatch": [{"hooks": [theirs]}]})
+        );
+        assert!(!remove(settings));
+        assert_eq!(settings["model"], "opus");
+    }
+
+    #[test]
+    fn nothing_left_after_removing_only_ours() {
+        let mut settings = json!({"hooks": {"Stop": [{"hooks": [ours()]}]}});
+        let settings = settings.as_object_mut().unwrap();
+        assert!(remove(settings));
+        assert!(settings.is_empty());
+    }
 }

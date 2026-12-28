@@ -51,10 +51,19 @@ impl Tree {
     pub fn refresh(&mut self, root: &Path) -> Vec<Change> {
         let on_disk = list(root);
         let mut changes = vec![];
-        let gone: Vec<_> = self.files.keys().filter(|p| !on_disk.contains_key(*p)).cloned().collect();
+        let gone: Vec<_> = self
+            .files
+            .keys()
+            .filter(|p| !on_disk.contains_key(*p))
+            .cloned()
+            .collect();
         for path in gone {
             let old = self.files.remove(&path);
-            changes.push(Change { path, old, new: None });
+            changes.push(Change {
+                path,
+                old,
+                new: None,
+            });
         }
         let stale: Vec<_> = on_disk
             .into_iter()
@@ -78,11 +87,21 @@ impl Tree {
 
     /// The whole repo as it was in a commit.
     pub fn at_commit(root: &Path, commit: &str) -> Result<Self> {
-        let out = git(root, &["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit])?;
-        let paths: Vec<_> = out.split('\0').filter(|p| wanted(p)).map(String::from).collect();
+        let out = git(
+            root,
+            &["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit],
+        )?;
+        let paths: Vec<_> = out
+            .split('\0')
+            .filter(|p| wanted(p))
+            .map(String::from)
+            .collect();
         let files = files_at(root, commit, paths)?;
         Ok(Self {
-            files: files.into_iter().filter_map(|(p, f)| Some((p, f?))).collect(),
+            files: files
+                .into_iter()
+                .filter_map(|(p, f)| Some((p, f?)))
+                .collect(),
         })
     }
 }
@@ -96,7 +115,11 @@ fn read_file(path: &str, src: &[u8], stamp: Stamp) -> File {
     let funcs = parse::parse(path, &String::from_utf8_lossy(src));
     File {
         stamp,
-        funcs: funcs.into_iter().filter(|f| !f.test).map(Arc::new).collect(),
+        funcs: funcs
+            .into_iter()
+            .filter(|f| !f.test)
+            .map(Arc::new)
+            .collect(),
     }
 }
 
@@ -141,7 +164,10 @@ fn parallel<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + Sync) -> Ve
                 })
             })
             .collect();
-        workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect()
     })
 }
 
@@ -183,7 +209,14 @@ pub fn fresh(changes: &[Change]) -> Vec<Fresh> {
 /// What changed between two commits, or since a commit if `to` is `None`.
 /// `tree` holds the newer side.
 pub fn changes(root: &Path, from: &str, to: Option<&str>, tree: &Tree) -> Result<Vec<Change>> {
-    let mut args = vec!["diff", "--name-only", "--no-renames", "--relative", "-z", from];
+    let mut args = vec![
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--relative",
+        "-z",
+        from,
+    ];
     args.extend(to);
     args.push("--");
     let mut paths: HashSet<String> = git(root, &args)?.split('\0').map(String::from).collect();
@@ -203,7 +236,11 @@ pub fn changes(root: &Path, from: &str, to: Option<&str>, tree: &Tree) -> Result
 }
 
 /// Reads files as they were in a commit. A file that wasn't there comes back as `None`.
-fn files_at(root: &Path, commit: &str, paths: Vec<String>) -> Result<Vec<(String, Option<Arc<File>>)>> {
+fn files_at(
+    root: &Path,
+    commit: &str,
+    paths: Vec<String>,
+) -> Result<Vec<(String, Option<Arc<File>>)>> {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -220,8 +257,16 @@ fn files_at(root: &Path, commit: &str, paths: Vec<String>) -> Result<Vec<(String
         writeln!(stdin, "{commit}:./{path}")?;
         stdin.flush()?;
         let mut header = String::new();
-        ensure!(stdout.read_line(&mut header)? > 0, "git stopped while reading {path}");
-        let src = match header.trim_end().rsplit(' ').next().map(str::parse::<usize>) {
+        ensure!(
+            stdout.read_line(&mut header)? > 0,
+            "git stopped while reading {path}"
+        );
+        let src = match header
+            .trim_end()
+            .rsplit(' ')
+            .next()
+            .map(str::parse::<usize>)
+        {
             Some(Ok(size)) => {
                 let mut src = vec![0; size + 1];
                 stdout.read_exact(&mut src)?;
@@ -248,7 +293,11 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .output()
         .context("could not run git")?;
     if !out.status.success() {
-        bail!("git {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
+        bail!(
+            "git {}: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -260,4 +309,105 @@ pub fn root_of(dir: &Path) -> Result<PathBuf> {
         .with_context(|| format!("could not find {}", dir.display()))?;
     let top = dir.ancestors().find(|d| d.join(".git").exists());
     Ok(top.unwrap_or(&dir).to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const F: &str = "def f(x):\n    return g(x) + 1\n";
+
+    fn change(path: &str, old: &str, new: &str) -> Change {
+        let file = |src: &str| {
+            (!src.is_empty()).then(|| Arc::new(read_file(path, src.as_bytes(), Default::default())))
+        };
+        Change {
+            path: path.into(),
+            old: file(old),
+            new: file(new),
+        }
+    }
+
+    fn names(changes: &[Change]) -> Vec<(String, bool)> {
+        let fresh = fresh(changes).into_iter();
+        fresh
+            .map(|f| (f.func.name.clone(), f.before.is_some()))
+            .collect()
+    }
+
+    #[test]
+    fn new_and_rewritten() {
+        let other = "def h(x):\n    return g(x) + 2\n";
+        assert_eq!(names(&[change("a.py", "", F)]), [("f".into(), false)]);
+        assert_eq!(
+            names(&[change("a.py", F, &format!("{F}\n{other}"))]),
+            [("h".into(), false)]
+        );
+        let edited = F.replace('1', "5");
+        assert_eq!(names(&[change("a.py", F, &edited)]), [("f".into(), true)]);
+    }
+
+    #[test]
+    fn moved_renamed_and_untouched() {
+        assert!(names(&[change("a.py", F, "\n\n# Comment\n"), change("b.py", "", F)]).is_empty());
+        assert!(names(&[change("a.py", F, &F.replace("f(", "better_name("))]).is_empty());
+        assert!(names(&[change("a.py", F, &format!("import os\n\n{F}"))]).is_empty());
+        assert!(names(&[change("a.py", F, "")]).is_empty());
+    }
+
+    #[test]
+    fn a_copy_is_new() {
+        let changes = [
+            change("a.py", F, &format!("X = 1\n{F}")),
+            change("b.py", "", F),
+        ];
+        assert_eq!(names(&changes), [("f".into(), false)]);
+    }
+
+    #[test]
+    fn reads_the_disk_and_commits() {
+        let dir = std::env::temp_dir().join(format!("wehavethat-repo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("skip")).unwrap();
+        let run = |args: &[&str]| git(&dir, args).unwrap();
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "user.email", "t@t"]);
+        std::fs::write(dir.join("a.py"), F).unwrap();
+        std::fs::write(dir.join("test_a.py"), F).unwrap();
+        std::fs::write(dir.join("skip/b.py"), F).unwrap();
+        std::fs::write(dir.join(IGNORE_FILE), "skip/\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "one"]);
+
+        let mut tree = Tree::default();
+        let first = tree.refresh(&dir);
+        assert_eq!(
+            first.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
+            ["a.py"]
+        );
+        assert!(tree.refresh(&dir).is_empty());
+
+        // An edit and a new file with a space and an accent in its name.
+        std::fs::write(dir.join("a.py"), F.replace('1', "50")).unwrap();
+        std::fs::write(dir.join("é b.py"), F.replace("f(", "k(")).unwrap();
+        let mut changed: Vec<_> = tree.refresh(&dir).into_iter().map(|c| c.path).collect();
+        changed.sort();
+        assert_eq!(changed, ["a.py", "é b.py"]);
+        let since = changes(&dir, "HEAD", None, &tree).unwrap();
+        assert_eq!(since.len(), 2);
+        assert!(since[0].old.is_some() && since[1].old.is_none());
+
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "two"]);
+        let now = Tree::at_commit(&dir, "HEAD").unwrap();
+        let mut paths: Vec<_> = now.files.keys().collect();
+        paths.sort();
+        assert_eq!(paths, ["a.py", "skip/b.py", "é b.py"]);
+        assert_eq!(
+            changes(&dir, "HEAD~1", Some("HEAD"), &now).unwrap().len(),
+            2
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
