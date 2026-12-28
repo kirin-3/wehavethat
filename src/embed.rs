@@ -14,8 +14,9 @@ use llama_cpp_2::token::LlamaToken;
 
 pub const DIMS: usize = 256;
 
-/// The model reads at most this many tokens of a function.
-const MAX_TOKENS: usize = 512;
+/// The model reads at most this many tokens of a function. That is enough to find the ones
+/// worth a closer look, which then compares them in full.
+const MAX_TOKENS: usize = 256;
 /// Tokens and functions per run of the model.
 const BATCH_TOKENS: usize = 1024;
 const BATCH_SEQS: usize = 16;

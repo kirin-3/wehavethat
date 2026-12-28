@@ -9,7 +9,10 @@ use crate::repo::Fresh;
 
 /// Smaller functions look alike without doing the same job.
 const MIN_TOKENS: usize = 20;
-const MIN_SCORE: f32 = 0.90;
+/// How close the vectors have to be at least.
+const MIN_SCORE: f32 = 0.86;
+/// How much of what two functions use they have to share at least.
+const MIN_SHARED: f32 = 0.5;
 
 pub struct Match {
     /// The new function, or in a scan the first of the two.
@@ -32,31 +35,75 @@ pub fn eligible(func: &Func) -> bool {
     !func.stub && !func.intended && !func.test && func.tokens >= MIN_TOKENS
 }
 
+/// How rare each name, word and number is in the repo. Two functions that both use
+/// `json` say little about each other; two that both use "KB" say a lot.
+struct Rarity {
+    seen: HashMap<u64, u32>,
+    funcs: usize,
+}
+
+impl Rarity {
+    fn new<'a>(all: impl ExactSizeIterator<Item = &'a Arc<Func>>) -> Self {
+        let funcs = all.len();
+        let mut seen = HashMap::new();
+        for one in all.flat_map(|f| &f.uses) {
+            *seen.entry(*one).or_default() += 1;
+        }
+        Self { seen, funcs }
+    }
+
+    fn weight(&self, what: u64) -> f32 {
+        let seen = self.seen.get(&what).copied().unwrap_or(0);
+        ((self.funcs as f32 + 2.0) / (seen as f32 + 1.0)).ln()
+    }
+
+    /// The share of what the two use that they have in common, from 0 to 1.
+    fn shared(&self, a: &Func, b: &Func) -> f32 {
+        let common = a.uses.iter().filter(|u| b.uses.binary_search(u).is_ok());
+        let common: f32 = common.map(|u| self.weight(*u)).sum();
+        let both: f32 = a.uses.iter().chain(&b.uses).map(|u| self.weight(*u)).sum();
+        if both > 0.0 {
+            common / (both - common)
+        } else {
+            0.0
+        }
+    }
+}
+
 /// How sure we are that one could replace the other, or `None` if we aren't.
-fn compare(a: &Func, b: &Func, vectors: &Vectors) -> Option<f32> {
-    judge(a, b, dot(vectors.get(&a.key)?, vectors.get(&b.key)?))
+fn compare(a: &Func, b: &Func, vectors: &Vectors, rarity: &Rarity) -> Option<f32> {
+    judge(
+        a,
+        b,
+        dot(vectors.get(&a.key)?, vectors.get(&b.key)?),
+        rarity,
+    )
 }
 
 /// The same for functions whose vectors are compared already.
-fn judge(a: &Func, b: &Func, score: f32) -> Option<f32> {
+fn judge(a: &Func, b: &Func, score: f32, rarity: &Rarity) -> Option<f32> {
     if score < MIN_SCORE || a.group != b.group || a.path == b.path {
         return None;
     }
-    Some(if a.body == b.body { 1.0 } else { score })
+    if a.body == b.body {
+        return Some(1.0);
+    }
+    (rarity.shared(a, b) >= MIN_SHARED).then_some(score)
 }
 
 /// The closest function for each new one.
 pub fn find(fresh: &[Fresh], all: &[Arc<Func>], vectors: &Vectors) -> Vec<Match> {
+    let rarity = Rarity::new(all.iter());
     let mut out: Vec<Match> = vec![];
     for Fresh { func, before } in fresh {
         let best = all
             .iter()
             .filter_map(|other| {
-                let score = compare(func, other, vectors)?;
+                let score = compare(func, other, vectors, &rarity)?;
                 // It was like that before this change, so it's no news.
                 let known = before
                     .as_ref()
-                    .is_some_and(|b| compare(b, other, vectors).is_some());
+                    .is_some_and(|b| compare(b, other, vectors, &rarity).is_some());
                 (!known).then_some((score, other))
             })
             .max_by(|a, b| a.0.total_cmp(&b.0));
@@ -95,13 +142,14 @@ pub struct Group {
 
 /// Compares every function with every other one. The surest groups come first.
 pub fn scan(all: &[Arc<Func>], vectors: &Vectors) -> Vec<Group> {
+    let rarity = Rarity::new(all.iter());
     let all: Vec<_> = all
         .iter()
         .filter_map(|f| Some((f, vectors.get(&f.key)?)))
         .collect();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut pairs: Vec<(usize, usize, f32)> = std::thread::scope(|scope| {
-        let all = &all;
+        let (all, rarity) = (&all, &rarity);
         let workers: Vec<_> = (0..threads)
             .map(|t| {
                 scope.spawn(move || {
@@ -109,7 +157,7 @@ pub fn scan(all: &[Arc<Func>], vectors: &Vectors) -> Vec<Group> {
                     for i in (t..all.len()).step_by(threads) {
                         let (a, va) = all[i];
                         for (j, (b, vb)) in all.iter().enumerate().skip(i + 1) {
-                            if let Some(score) = judge(a, b, dot(va, vb)) {
+                            if let Some(score) = judge(a, b, dot(va, vb), rarity) {
                                 pairs.push((i, j, score));
                             }
                         }

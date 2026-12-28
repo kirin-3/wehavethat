@@ -1,5 +1,7 @@
 //! Splits source files into functions.
 
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash as _, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -38,6 +40,10 @@ pub struct Func {
     pub tokens: usize,
     /// Changes when the code changes, but not when only comments, layout or the name do.
     pub body: Hash,
+    /// What the function works with: the names it takes from outside and off other things,
+    /// and the words and numbers written in it. Its own variables aren't in here, because
+    /// a copy often names them differently. Hashed and sorted.
+    pub uses: Vec<u64>,
     /// Nothing to reuse: an empty, abstract or constant function.
     pub stub: bool,
     pub test: bool,
@@ -347,6 +353,8 @@ impl Walk<'_> {
         let mut tokens = 0;
         let mut hasher = Sha256::new();
         let mut intended = around.intended;
+        let own = self.own_names(node);
+        let mut uses = vec![];
         let mut stack = vec![node];
         while let Some(n) = stack.pop() {
             if n.kind().contains("comment") {
@@ -356,8 +364,11 @@ impl Walk<'_> {
             if Some(n) == docstring {
                 continue;
             }
+            if n.start_byte() >= body.start_byte() {
+                self.uses(n, &own, &mut uses);
+            }
             // A string counts as one token, whatever is in it.
-            if n.child_count() == 0 || matches!(n.kind(), "string" | "string_literal") {
+            if n.child_count() == 0 || is_string(n) {
                 let text = self.text(n).trim();
                 if text.is_empty() {
                     continue;
@@ -373,6 +384,8 @@ impl Walk<'_> {
                 stack[from..].reverse();
             }
         }
+        uses.sort_unstable();
+        uses.dedup();
         let code = dedent(self.src, whole);
         self.out.push(Func {
             path: self.path.clone(),
@@ -384,12 +397,97 @@ impl Walk<'_> {
             code,
             tokens,
             body: short(hasher.finalize()),
+            uses,
             stub: is_stub(body, docstring),
             test: around.test,
             intended,
             name,
         });
         true
+    }
+}
+
+impl Walk<'_> {
+    /// Adds what a node contributes to `Func::uses`.
+    fn uses(&self, node: Node, own: &HashSet<&str>, uses: &mut Vec<u64>) {
+        let mut add = |kind: u8, text: &str| {
+            let mut hasher = DefaultHasher::new();
+            (kind, text).hash(&mut hasher);
+            uses.push(hasher.finish());
+        };
+        const NAME: u8 = 0;
+        const WORD: u8 = 1;
+        match node.kind() {
+            "identifier" if !own.contains(self.text(node)) => add(NAME, self.text(node)),
+            // `x.name` and `{ name: … }`
+            "property_identifier" | "shorthand_property_identifier" | "field_identifier" => {
+                add(NAME, self.text(node));
+            }
+            "attribute" => {
+                if let Some(name) = node.child_by_field_name("attribute") {
+                    add(NAME, self.text(name));
+                }
+            }
+            _ if is_string(node)
+                || matches!(node.kind(), "string_fragment" | "string_content" | "regex") =>
+            {
+                let words = self.text(node).split(|c: char| !c.is_alphanumeric());
+                for word in words.filter(|w| !w.is_empty()) {
+                    add(WORD, &word.to_lowercase());
+                }
+            }
+            "integer" | "float" | "number" | "integer_literal" | "float_literal" => {
+                // Everything uses 0 and 1.
+                if !matches!(self.text(node), "0" | "1") {
+                    add(WORD, self.text(node));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The parameters and variables of a function, and of the functions inside it.
+    fn own_names(&self, func: Node) -> HashSet<&str> {
+        let mut own = HashSet::new();
+        let mut stack = vec![(func, false)];
+        while let Some((node, binds)) = stack.pop() {
+            let name = matches!(
+                node.kind(),
+                "identifier" | "shorthand_property_identifier_pattern"
+            );
+            if binds && name {
+                own.insert(self.text(node));
+            }
+            // `x.a = 1` and `x[i] = 1` don't make a variable.
+            let binds = binds && !matches!(node.kind(), "attribute" | "subscript");
+            let mut cursor = node.walk();
+            let mut more = cursor.goto_first_child();
+            while more {
+                let child = cursor.node();
+                let field = cursor.field_name().unwrap_or("");
+                let new = match node.kind() {
+                    "assignment" | "for_statement" | "for_in_clause" | "for_in_statement" => {
+                        field == "left"
+                    }
+                    "variable_declarator" | "named_expression" | "function_declaration" => {
+                        field == "name"
+                    }
+                    "let_declaration" | "for_expression" | "let_condition" | "match_arm" => {
+                        field == "pattern"
+                    }
+                    "arrow_function" | "catch_clause" => field == "parameter",
+                    "as_pattern" => field == "alias",
+                    _ => false,
+                };
+                let params = matches!(
+                    child.kind(),
+                    "parameters" | "lambda_parameters" | "formal_parameters" | "closure_parameters"
+                );
+                stack.push((child, binds || new || params));
+                more = cursor.goto_next_sibling();
+            }
+        }
+        own
     }
 }
 
@@ -426,6 +524,19 @@ fn named_by<'t>(
         ("arguments", _) if first => around.named_by.filter(|by| by.in_call),
         _ => None,
     }
+}
+
+/// A string without code inside.
+fn is_string(node: Node) -> bool {
+    let string = matches!(
+        node.kind(),
+        "string" | "string_literal" | "raw_string_literal"
+    );
+    let mut cursor = node.walk();
+    string
+        && node
+            .children(&mut cursor)
+            .all(|c| c.kind() != "interpolation")
 }
 
 fn short(digest: impl AsRef<[u8]>) -> Hash {
@@ -706,6 +817,42 @@ const size = (bytes: number): string => {
             )
             .intended
         );
+    }
+
+    #[test]
+    fn uses_leave_out_own_variables() {
+        let same = |path: &str, a: &str, b: &str| one(path, a).uses == one(path, b).uses;
+        assert!(same(
+            "a.py",
+            "def f(path, *, limit=5):\n    with open(path) as file:\n        return [json.loads(x) for x in file]\n",
+            "def g(source):\n    with open(source) as handle:\n        rows = [json.loads(line) for line in handle]\n        return rows\n",
+        ));
+        assert!(same(
+            "a.ts",
+            "const f = (a: number) => { const { b, c: d } = run(a); return b + d }",
+            "function g(n: string) { const { b, c: other } = run(n); return b + other }",
+        ));
+        assert!(same(
+            "a.rs",
+            "fn f(a: &str) -> usize { let n = a.len(); std::cmp::max(n, 7) }",
+            "fn g(text: &str) -> usize { let size = text.len(); std::cmp::max(size, 7) }",
+        ));
+        // Other people's variables and what is written out do count.
+        assert!(!same(
+            "a.ts",
+            "const f = () => { open.value = go() }",
+            "const f = () => { shut.value = go() }"
+        ));
+        assert!(!same(
+            "a.py",
+            "def f():\n    return get('a')\n",
+            "def f():\n    return get('b')\n"
+        ));
+        assert!(!same(
+            "a.py",
+            "def f(self):\n    return self.a()\n",
+            "def f(self):\n    return self.b()\n"
+        ));
     }
 
     #[test]
