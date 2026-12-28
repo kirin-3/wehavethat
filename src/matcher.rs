@@ -126,7 +126,7 @@ pub fn find(fresh: &[Fresh], all: &[Arc<Func>], vectors: &Vectors) -> Vec<Match>
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     // In chunks, so that the compiler can use the wide registers.
     let mut sums = [0.0; 16];
-    for (x, y) in a.chunks_exact(16).zip(b.chunks_exact(16)) {
+    for (x, y) in a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
         for i in 0..16 {
             sums[i] += x[i] * y[i];
         }
