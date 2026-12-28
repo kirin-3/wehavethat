@@ -30,7 +30,7 @@ cd wehavethat
 cargo install --path .
 ```
 
-To run the model on the GPU, which makes the first index much faster, build it with Vulkan instead:
+To run the model on the GPU, which should make the first index much faster, build it with Vulkan instead. This build has only been run on a software Vulkan device so far, where it gave the same vectors as the CPU build:
 
 ```sh
 sudo pacman -S --needed vulkan-headers spirv-headers shaderc
@@ -76,6 +76,30 @@ Two functions are only reported when both of these hold:
 Functions in the same file, and functions in languages that can't share code, are never compared.
 
 A function that was only moved or renamed in one step isn't new. Neither is code that came from a `git pull`, `checkout`, `merge` and the like, or what you change yourself between two messages. If two sessions work in one folder and it can't be told which of them made a change, neither hears about it.
+
+## How well it works
+
+Measured on [wLib](https://github.com/kirin-3/wLib) (Python and Vue, 14,723 functions outside tests, 12,441 of them big enough to index), on a 4-core 2.8 GHz cloud CPU without a GPU.
+
+Its last 200 commits that touch code add or rewrite 4,328 functions. Checking each commit against what was there before it gave 139 warnings, and reading both functions of each one gave this:
+
+| Warnings | Real copies |
+|---|---|
+| Exact copies | 22 of 22 |
+| Pairs the limits were set with | 48 of 57 |
+| Pairs the limits were not set with | 42 of 60 |
+| **All** | **112 of 139 (81%)** |
+
+Without the pairs that the limits were set with, it is 64 of 82 (78%). How many copies it misses was not measured, and neither was any other real repo.
+
+| Time | |
+|---|---|
+| First index of wLib | 1.5 to 2 hours, once, about 1.6 functions a second |
+| Hook when nothing changed | 16 ms |
+| Hook after one new function | 335 ms (median), 433 ms (slowest) |
+| `scan` of all of wLib | 16 s |
+
+With wLib loaded the server uses about 510 MB of memory, 310 MB of which is the model file, which the system can drop when it needs the room.
 
 ## What runs, and where things are
 
