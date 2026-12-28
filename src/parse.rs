@@ -1,0 +1,475 @@
+//! Splits source files into functions.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+use tree_sitter::{Language, Node, Parser};
+
+/// Put this in a comment in or right above a function to keep it out of every report.
+pub const MARKER: &str = "wehavethat: intended";
+
+/// Files larger than this are bundles or data, not code someone wrote.
+const MAX_FILE: usize = 2_000_000;
+
+pub type Hash = [u8; 16];
+
+/// Functions are only compared within a group, because code can't be shared across them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Group {
+    Python,
+    Js,
+    Rust,
+}
+
+#[derive(Debug)]
+pub struct Func {
+    pub path: Arc<str>,
+    pub name: String,
+    /// The class, impl or object the function belongs to, or "".
+    pub owner: String,
+    pub line: usize,
+    pub end: usize,
+    pub group: Group,
+    pub code: String,
+    /// Code tokens, without comments and docstrings.
+    pub tokens: usize,
+    /// Changes when the code changes, but not when only comments, layout or the name do.
+    pub body: Hash,
+    /// Nothing to reuse: an empty, abstract or constant function.
+    pub stub: bool,
+    pub test: bool,
+    pub intended: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Lang {
+    Python,
+    Js,
+    Ts,
+    Tsx,
+    Rust,
+    Vue,
+}
+
+fn lang_of(path: &str) -> Option<Lang> {
+    let ext = path.rsplit_once('.')?.1;
+    Some(match ext {
+        "py" => Lang::Python,
+        "js" | "mjs" | "cjs" | "jsx" => Lang::Js,
+        "ts" | "mts" | "cts" => Lang::Ts,
+        "tsx" => Lang::Tsx,
+        "rs" => Lang::Rust,
+        "vue" => Lang::Vue,
+        _ => return None,
+    })
+}
+
+pub fn is_source(path: &str) -> bool {
+    lang_of(path).is_some() && !path.ends_with(".d.ts") && !path.contains(".min.")
+}
+
+pub fn is_test_path(path: &str) -> bool {
+    let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+    let stem = file.split('.').next().unwrap_or(file);
+    dir.split('/')
+        .any(|d| matches!(d, "test" | "tests" | "__tests__" | "e2e" | "testdata" | "fixtures"))
+        || stem.starts_with("test_")
+        || stem.ends_with("_test")
+        || stem == "conftest"
+        || file.contains(".test.")
+        || file.contains(".spec.")
+}
+
+pub fn parse(path: &str, src: &str) -> Vec<Func> {
+    let Some(lang) = lang_of(path) else {
+        return vec![];
+    };
+    if src.len() > MAX_FILE {
+        return vec![];
+    }
+    let path: Arc<str> = path.into();
+    let mut out = vec![];
+    if let Lang::Vue = lang {
+        for script in vue_scripts(src) {
+            let lines = src[..script.start].matches('\n').count();
+            parse_part(&path, &src[script.start..script.end], script.lang, lines, &mut out);
+        }
+    } else {
+        parse_part(&path, src, lang, 0, &mut out);
+    }
+    out
+}
+
+struct Script {
+    start: usize,
+    end: usize,
+    lang: Lang,
+}
+
+/// The `<script>` blocks of a Vue file. They sit at the top level, so a tag inside the
+/// template or a string is skipped by only looking at the start of a line.
+fn vue_scripts(src: &str) -> Vec<Script> {
+    let mut out = vec![];
+    let mut pos = 0;
+    while let Some(i) = src[pos..].find("<script").map(|i| i + pos) {
+        pos = i + "<script".len();
+        let line_start = i == 0 || src.as_bytes()[i - 1] == b'\n';
+        let boundary = src[pos..].starts_with(|c: char| c == '>' || c.is_whitespace());
+        if !line_start || !boundary {
+            continue;
+        }
+        let mut quote = None;
+        let Some(tag_end) = src[pos..].char_indices().find_map(|(n, c)| match (quote, c) {
+            (None, '>') => Some(pos + n),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                None
+            }
+            (Some(q), c) if q == c => {
+                quote = None;
+                None
+            }
+            _ => None,
+        }) else {
+            break;
+        };
+        let attrs = &src[pos..tag_end];
+        let start = tag_end + 1;
+        if attrs.trim_end().ends_with('/') {
+            continue;
+        }
+        let Some(end) = src[start..].find("</script").map(|n| n + start) else {
+            break;
+        };
+        let has = |lang: &str| {
+            attrs.contains(&format!("lang=\"{lang}\"")) || attrs.contains(&format!("lang='{lang}'"))
+        };
+        let lang = if has("ts") {
+            Lang::Ts
+        } else if has("tsx") {
+            Lang::Tsx
+        } else {
+            Lang::Js
+        };
+        out.push(Script { start, end, lang });
+        pos = end;
+    }
+    out
+}
+
+fn parse_part(path: &Arc<str>, src: &str, lang: Lang, line0: usize, out: &mut Vec<Func>) {
+    let (language, group): (Language, _) = match lang {
+        Lang::Python => (tree_sitter_python::LANGUAGE.into(), Group::Python),
+        Lang::Js | Lang::Vue => (tree_sitter_javascript::LANGUAGE.into(), Group::Js),
+        Lang::Ts => (tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), Group::Js),
+        Lang::Tsx => (tree_sitter_typescript::LANGUAGE_TSX.into(), Group::Js),
+        Lang::Rust => (tree_sitter_rust::LANGUAGE.into(), Group::Rust),
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&language).expect("grammar matches the parser");
+    let Some(tree) = parser.parse(src, None) else {
+        return;
+    };
+    let mut walk = Walk {
+        path,
+        src,
+        group,
+        line0,
+        out,
+    };
+    walk.visit(tree.root_node(), is_test_path(path));
+}
+
+struct Walk<'a> {
+    path: &'a Arc<str>,
+    src: &'a str,
+    group: Group,
+    line0: usize,
+    out: &'a mut Vec<Func>,
+}
+
+/// What a node needs to know about the nodes above and before it. It is handed down,
+/// because asking the tree for a parent or sibling gets slow in a big file.
+#[derive(Clone)]
+struct Around<'t> {
+    /// The class, impl or object the node is in.
+    owner: Rc<str>,
+    test: bool,
+    /// A comment right above says the copy is intended.
+    intended: bool,
+    /// The definition a function without its own name takes its name from.
+    named_by: Option<NamedBy<'t>>,
+}
+
+/// `const f = …`, `f: …`, `x.f = …` or a class field.
+#[derive(Clone, Copy)]
+struct NamedBy<'t> {
+    name: Node<'t>,
+    whole: Node<'t>,
+    /// The function is an argument, as in `const f = computed(() => …)`.
+    in_call: bool,
+}
+
+impl Walk<'_> {
+    /// Uses its own stack, because generated code can nest deeper than ours allows.
+    fn visit(&mut self, root: Node, test: bool) {
+        let mut stack = vec![(
+            root,
+            Around {
+                owner: "".into(),
+                test,
+                intended: false,
+                named_by: None,
+            },
+        )];
+        while let Some((node, around)) = stack.pop() {
+            let mut owner = around.owner.clone();
+            match node.kind() {
+                "class_definition" | "class_declaration" | "class" | "trait_item"
+                | "abstract_class_declaration" => {
+                    if let Some(name) = node.child_by_field_name("name") {
+                        owner = self.text(name).into();
+                    }
+                }
+                "impl_item" => {
+                    if let Some(name) = node.child_by_field_name("type") {
+                        owner = self.text(name).into();
+                    }
+                }
+                _ => {
+                    if self.function(node, &around) {
+                        owner = "".into();
+                    }
+                }
+            }
+            // `// comment` above `export const f = …` still belongs to f.
+            let wraps = matches!(
+                node.kind(),
+                "export_statement"
+                    | "lexical_declaration"
+                    | "variable_declaration"
+                    | "variable_declarator"
+                    | "expression_statement"
+                    | "assignment_expression"
+                    | "decorated_definition"
+                    | "public_field_definition"
+                    | "field_definition"
+                    | "pair"
+                    | "call_expression"
+                    | "arguments"
+            );
+            let mut intended = false;
+            let mut test = around.test;
+            let mut first = true;
+            let mut cursor = node.walk();
+            let mut more = cursor.goto_first_child();
+            while more {
+                let child = cursor.node();
+                if child.kind().contains("comment") {
+                    intended |= self.text(child).contains(MARKER);
+                } else if child.kind() == "attribute_item" {
+                    let attr = self.text(child);
+                    test |= attr.contains("test") && !attr.contains("not(test)");
+                } else if child.is_named() {
+                    let named_by = named_by(node, cursor.field_name(), first, &around);
+                    stack.push((
+                        child,
+                        Around {
+                            owner: owner.clone(),
+                            test,
+                            intended: intended || wraps && around.intended,
+                            named_by,
+                        },
+                    ));
+                    first = false;
+                    intended = false;
+                    test = around.test;
+                }
+                more = cursor.goto_next_sibling();
+            }
+        }
+    }
+
+    fn text(&self, node: Node) -> &str {
+        &self.src[node.byte_range()]
+    }
+
+    /// Records the node if it is a function with a name and a body. Callbacks without a
+    /// name belong to the function around them.
+    fn function(&mut self, node: Node, around: &Around) -> bool {
+        let (name, whole) = match node.kind() {
+            "function_definition"
+            | "function_item"
+            | "function_declaration"
+            | "generator_function_declaration"
+            | "method_definition" => (node.child_by_field_name("name"), node),
+            "arrow_function" | "function_expression" | "generator_function" => {
+                match around.named_by {
+                    Some(by) => (Some(by.name), by.whole),
+                    None => return false,
+                }
+            }
+            _ => return false,
+        };
+        let Some(body) = node.child_by_field_name("body") else {
+            return false;
+        };
+        let name = name.map_or("default", |n| self.text(n)).to_string();
+        let docstring = docstring(body);
+        let mut tokens = 0;
+        let mut hasher = Sha256::new();
+        let mut intended = around.intended;
+        let mut stack = vec![node];
+        while let Some(n) = stack.pop() {
+            if n.kind().contains("comment") {
+                intended |= self.text(n).contains(MARKER);
+                continue;
+            }
+            if Some(n) == docstring {
+                continue;
+            }
+            // A string counts as one token, whatever is in it.
+            if n.child_count() == 0 || matches!(n.kind(), "string" | "string_literal") {
+                let text = self.text(n).trim();
+                if text.is_empty() {
+                    continue;
+                }
+                tokens += 1;
+                let own_name = n.start_byte() < body.start_byte() && text == name;
+                hasher.update(if own_name { "" } else { text });
+                hasher.update([0]);
+            } else {
+                let from = stack.len();
+                let mut cursor = n.walk();
+                stack.extend(n.children(&mut cursor));
+                stack[from..].reverse();
+            }
+        }
+        self.out.push(Func {
+            path: self.path.clone(),
+            owner: around.owner.to_string(),
+            line: self.line0 + whole.start_position().row + 1,
+            end: self.line0 + whole.end_position().row + 1,
+            group: self.group,
+            code: dedent(self.src, whole),
+            tokens,
+            body: hasher.finalize()[..16].try_into().unwrap(),
+            stub: is_stub(body, docstring),
+            test: around.test,
+            intended,
+            name,
+        });
+        true
+    }
+}
+
+/// The name that `node` gives to a function in the child at `field`.
+fn named_by<'t>(
+    node: Node<'t>,
+    field: Option<&str>,
+    first: bool,
+    around: &Around<'t>,
+) -> Option<NamedBy<'t>> {
+    let new = |name_field: &str| {
+        Some(NamedBy {
+            name: node.child_by_field_name(name_field)?,
+            whole: node,
+            in_call: false,
+        })
+    };
+    match (node.kind(), field) {
+        ("variable_declarator" | "public_field_definition", Some("value")) => new("name"),
+        ("field_definition", Some("value")) => new("property"),
+        ("pair", Some("value")) => new("key"),
+        ("assignment_expression", Some("right")) => new("left"),
+        ("parenthesized_expression" | "as_expression" | "satisfies_expression", _) => {
+            around.named_by
+        }
+        ("call_expression", Some("arguments")) => around
+            .named_by
+            .filter(|by| !by.in_call && by.whole.kind() != "pair")
+            .map(|by| NamedBy { in_call: true, ..by }),
+        ("arguments", _) if first => around.named_by.filter(|by| by.in_call),
+        _ => None,
+    }
+}
+
+fn docstring(body: Node) -> Option<Node> {
+    let first = body.named_child(0)?;
+    let is_doc = body.kind() == "block"
+        && first.kind() == "expression_statement"
+        && first.named_child_count() == 1
+        && first.named_child(0)?.kind() == "string";
+    is_doc.then_some(first)
+}
+
+/// True when the body is empty or a single statement that calls and computes nothing.
+fn is_stub(body: Node, docstring: Option<Node>) -> bool {
+    let block = matches!(body.kind(), "block" | "statement_block");
+    let mut cursor = body.walk();
+    let parts: Vec<_> = if block {
+        body.named_children(&mut cursor)
+            .filter(|n| !n.kind().contains("comment") && Some(*n) != docstring)
+            .collect()
+    } else {
+        vec![body]
+    };
+    match parts.as_slice() {
+        [] => true,
+        [one] => {
+            matches!(one.kind(), "raise_statement" | "throw_statement") || !does_something(*one)
+        }
+        _ => false,
+    }
+}
+
+fn does_something(node: Node) -> bool {
+    let kind = node.kind();
+    if kind.contains("call")
+        || kind.contains("binary")
+        || kind.contains("comparison")
+        || kind.contains("boolean_operator")
+        || kind.contains("comprehension")
+        || kind.contains("assignment")
+        || kind.contains("template_substitution")
+        || matches!(
+            kind,
+            "interpolation"
+                | "macro_invocation"
+                | "conditional_expression"
+                | "ternary_expression"
+                | "if_statement"
+                | "if_expression"
+                | "match_expression"
+                | "for_statement"
+                | "while_statement"
+                | "try_statement"
+                | "with_statement"
+                | "new_expression"
+        )
+    {
+        return true;
+    }
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(does_something)
+}
+
+/// The source of a node without the indentation its first line has.
+fn dedent(src: &str, node: Node) -> String {
+    let start = node.start_byte();
+    let line_start = src[..start].rfind('\n').map_or(0, |i| i + 1);
+    let indent: String = src[line_start..start]
+        .chars()
+        .take_while(|c| c.is_whitespace())
+        .collect();
+    let code = &src[node.byte_range()];
+    if indent.is_empty() {
+        return code.to_string();
+    }
+    let lines: Vec<_> = code
+        .split('\n')
+        .map(|l| l.strip_prefix(indent.as_str()).unwrap_or(l))
+        .collect();
+    lines.join("\n")
+}

@@ -1,0 +1,3 @@
+# llama.cpp only uses AVX2 and friends when it is told which CPU to build for.
+[build]
+rustflags = ["-C", "target-cpu=native"]
