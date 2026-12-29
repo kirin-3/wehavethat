@@ -14,7 +14,23 @@ Linux only for now.
 
 ## Install
 
-You build it yourself, there are no prebuilt binaries yet. On Arch, with a GPU:
+Download it, with a GPU:
+
+```sh
+curl -LO https://github.com/kirin-3/wehavethat/releases/latest/download/wehavethat-linux-x86_64-vulkan.tar.gz
+tar xzf wehavethat-linux-x86_64-vulkan.tar.gz
+install -Dt ~/.local/bin wehavethat-linux-x86_64-vulkan/wehavethat
+```
+
+It needs the Vulkan loader: `vulkan-icd-loader` on Arch, `libvulkan1` on Debian and Ubuntu, `vulkan-loader` on Fedora.
+
+No GPU? Leave out `-vulkan` everywhere, then you don't need the loader either. It works the same, but the first index of a big repo can take hours instead of minutes.
+
+Both are for x86-64 CPUs with AVX2 (Intel from about 2013, AMD from about 2015) and distros with glibc 2.36 or newer, like Debian 12 or Ubuntu 24.04. `~/.local/bin` has to be on your `PATH`.
+
+### Build it yourself
+
+This also makes it fit your CPU exactly. On Arch, with a GPU:
 
 ```sh
 sudo pacman -S --needed rust cmake clang git vulkan-headers spirv-headers shaderc
@@ -23,11 +39,11 @@ cd wehavethat
 cargo install --path . --features vulkan
 ```
 
-No GPU? Leave out `--features vulkan` and the last 3 packages. It works the same, but the first index of a big repo can take hours instead of minutes.
+Without a GPU, leave out `--features vulkan` and the last 3 packages.
 
 On other distros you need Rust, a C++ compiler, CMake and libclang, plus the Vulkan headers, SPIR-V headers and `glslc` for the GPU build.
 
-The program ends up in `~/.cargo/bin`, so that has to be on your `PATH`.
+This one ends up in `~/.cargo/bin`.
 
 ## Use it
 
