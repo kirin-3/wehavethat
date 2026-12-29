@@ -1,27 +1,29 @@
 # wehavethat
 
-Tells an AI coding agent when it writes a function your repo already has.
+Claude Code loves writing a function your repo already has. wehavethat catches it in the act and shows it the old one.
 
-It indexes every function in a repo as a vector, on your own machine. When Claude Code adds or rewrites a function that sits close to an existing one, wehavethat shows it that function next to the tool result:
+It runs on your own machine and indexes every function in the repo. When Claude adds or rewrites a function that's too close to an existing one, this lands next to the tool result:
 
-```
+````
 wehavethat: this repo may already have what you just wrote.
 
 New: human_bytes (src/report.py:1)
 Existing: format_size (src/sizes.py:1)
+```
 <the code of format_size>
+```
 
 If the existing function does the same job, use it instead of a second copy, and move it
 somewhere shared if you have to. If it doesn't, carry on.
-```
+````
 
-It never blocks an edit, and it says nothing when it finds nothing.
+It never blocks an edit. If it finds nothing, it stays quiet.
 
-Works with Python, TypeScript, JavaScript, Rust and the script part of `.vue` files, on Linux. There is no account, no API key, and your code never leaves your machine.
+It reads Python, TypeScript, JavaScript, Rust and the script part of `.vue` files. Linux only for now. There's no account and no API key, and your code stays on your machine.
 
 ## Install
 
-You need Rust, a C++ compiler, CMake and libclang. On Arch:
+There are no prebuilt binaries, so you build it yourself. On Arch:
 
 ```sh
 sudo pacman -S --needed rust cmake clang git
@@ -30,91 +32,109 @@ cd wehavethat
 cargo install --path .
 ```
 
-To run the model on the GPU, which should make the first index much faster, build it with Vulkan instead. This build has only been run on a software Vulkan device so far, where it gave the same vectors as the CPU build:
+If you have a GPU, use the Vulkan build. The first index of a big repo takes about 2 minutes with it, and about 2 hours on a small CPU.
 
 ```sh
 sudo pacman -S --needed vulkan-headers spirv-headers shaderc
 cargo install --path . --features vulkan
 ```
 
-`cargo install` puts the program in `~/.cargo/bin`, which has to be on your `PATH`.
+On other distros you need Rust, a C++ compiler, CMake and libclang, plus the Vulkan headers, SPIR-V headers and `glslc` for the GPU build.
 
-## Turn it on for a repo
+The program ends up in `~/.cargo/bin`, so that has to be on your `PATH`.
+
+## Turn it on in a repo
 
 ```sh
 cd your-repo
 wehavethat on
 ```
 
-The first time, this downloads the model (EmbeddingGemma 2, 310 MB) and reads every function in the repo. You can stop it and run it again, and it carries on where it was. The hooks go into `.claude/settings.local.json`, which is only for you, and they work from the next Claude Code session on. `wehavethat off` takes them out again.
+The first run downloads the model (EmbeddingGemma 2, 310 MB) and reads every function in the repo. You can stop it halfway and run it again later, it picks up where it was.
+
+Warnings start with your next Claude Code session. The hooks go into `.claude/settings.local.json`, so only you get them. `wehavethat off` takes them out again.
 
 ## Commands
 
 | | |
 |---|---|
-| `wehavethat on` / `off` | Turn the warnings for Claude Code on or off in this repo |
-| `wehavethat index` | Read every function that isn't in the index yet |
-| `wehavethat scan` | List the functions in the repo that repeat each other |
-| `wehavethat check` | Check the changes that aren't committed yet |
-| `wehavethat check A..B` | Check what commit B added since commit A, like `main..my-branch` |
+| `wehavethat on` / `off` | Turn the warnings on or off in this repo |
+| `wehavethat scan` | List the functions that already repeat each other |
+| `wehavethat check` | Check your uncommitted changes |
+| `wehavethat check A..B` | Check what B added since A, like `main..my-branch` |
+| `wehavethat index` | Read new functions into the index without turning anything on |
 
-`scan` and `check` take `--json`.
+`scan` and `check` also take `--json`.
 
-## Leaving things out
+Try `scan` first if you're curious. It works without Claude Code, and on my own project it found 363 groups.
 
-- Tests, very small functions, and functions that only return a value or raise an error are always left out.
-- So is everything git ignores, and every path in a `.wehavethatignore` file in the top folder, which is written like a `.gitignore`.
-- To keep one copy on purpose, write the comment `wehavethat: intended` in or right above it.
+## Does it work?
 
-## How it decides
+Mostly. I tested it on [wLib](https://github.com/kirin-3/wLib), my game manager, which is Python and Vue with about 12,500 functions big enough to index. No other real repo has been measured yet.
 
-Two functions are only reported when both of these hold:
-
-1. Their vectors are close. This finds copies with other names and another shape, but it also finds functions that merely look alike.
-2. They use the same things: the same outside names, texts and numbers. Rare ones count more than common ones, so sharing `"KB"` says more than sharing `len`.
-
-Functions in the same file, and functions in languages that can't share code, are never compared.
-
-A function that was only moved or renamed in one step isn't new. Neither is code that came from a `git pull`, `checkout`, `merge` and the like, or what you change yourself between two messages. If two sessions work in one folder and it can't be told which of them made a change, neither hears about it.
-
-## How well it works
-
-Measured on [wLib](https://github.com/kirin-3/wLib) (Python and Vue, 14,723 functions outside tests, 12,441 of them big enough to index), on a 4-core 2.8 GHz cloud CPU without a GPU.
-
-Its last 200 commits that touch code add or rewrite 4,328 functions. Checking each commit against what was there before it gave 139 warnings, and reading both functions of each one gave this:
+**Are the warnings right?** About 4 out of 5 times. Replaying wLib's last 200 code commits gave 139 warnings. Claude then read both functions of every pair and judged 112 of them to be real copies.
 
 | Warnings | Real copies |
 |---|---|
 | Exact copies | 22 of 22 |
-| Pairs the limits were set with | 48 of 57 |
-| Pairs the limits were not set with | 42 of 60 |
+| Pairs used to tune the limits | 48 of 57 |
+| Pairs not used for tuning | 42 of 60 |
 | **All** | **112 of 139 (81%)** |
 
-Without the pairs that the limits were set with, it is 64 of 82 (78%). How many copies it misses was not measured, and neither was any other real repo.
+Leave out the pairs it was tuned on and it's 64 of 82 (78%).
 
-| Time | |
-|---|---|
-| First index of wLib | roughly 2 hours, once, with other work running beside it |
-| Hook when nothing changed | 16 ms |
-| Hook after one new function | 335 ms (median), 433 ms (slowest) |
-| `scan` of all of wLib | 16 s |
+**What does it miss?** Some. In a small test with 10 existing functions rewritten in a different style, it caught 7. One of the 3 misses was a folder size function that used `os.scandir` where the original had `os.walk`. It gave no false alarms on 5 new functions.
 
-With wLib loaded the server uses about 510 MB of memory, 300 MB of which is the model file, which the system can drop when it needs the room.
+**Does Claude listen?** So far, yes. In 3 short Sonnet sessions, 2 got a warning, and both swapped their copy for the existing function. The third searched the repo first and needed no help. A second copy in one of them, a SHA-256 helper, slipped through without a warning.
 
-## What runs, and where things are
+One session also moved the old function to a shared file, so expect a diff to sometimes touch files you didn't mention.
 
-The hooks talk to a small server that keeps the model in memory. It starts with a session and stops after an hour without anything to do. If it isn't there or takes longer than 3 seconds, the agent goes on, and a late answer comes with its next step.
+## Speed
 
-- The model and the vectors are in `~/.local/share/wehavethat`. Delete that folder to start over.
-- Repos and worktrees share the vectors, so the same code is only read once.
+Both columns are wLib.
+
+| | Ryzen 7 5800X3D, RX 5700 XT | 4-core cloud CPU, no GPU |
+|---|---|---|
+| First index | 110 s | about 2 hours |
+| Hook, nothing changed | 9 ms | 16 ms |
+| Hook, one new function | about 37 ms | 335 ms |
+| `scan` | 0.8 s | 16 s |
+
+The first new function of a session can take a bit longer (153 ms on the GPU).
+
+A small server keeps the model in memory, about 450 to 580 MB with wLib loaded. 300 MB of that is the model file, which the system can drop when it needs the room.
+
+## How it decides
+
+A pair has to pass two checks:
+
+1. The vectors of the two functions are close. That finds copies with other names and a different shape, but also functions that only look alike.
+2. They use the same outside names, texts and numbers. Rare ones count more, so sharing `"KB"` says a lot more than sharing `len`.
+
+It only looks across files, so 2 similar functions in the same file are fine. It also never compares languages that can't share code.
+
+Code you moved or renamed in one step doesn't count as new. Neither does anything from a `git pull`, `checkout` or `merge`, or what you edit yourself between messages. If 2 sessions work in the same folder and it can't tell who wrote something, neither gets a warning.
+
+## Leaving things out
+
+Tests, tiny functions, and functions that only return a value or raise an error are always skipped. So is everything git ignores.
+
+- To skip more paths, put a `.wehavethatignore` in the top folder. It works like a `.gitignore`.
+- To keep one copy on purpose, write the comment `wehavethat: intended` in the function or right above it.
+
+## What it leaves on your disk
+
+The model and the vectors are in `~/.local/share/wehavethat`. Delete that folder to start over. All repos and worktrees share it, so the same code is only read once.
+
+The server starts with a session and quits after an hour of nothing to do. If it's down or takes longer than 3 seconds, Claude carries on without it, and a late warning comes with the next step.
 
 ## Tests
 
 ```sh
 cargo test --release
-cargo test --release -- --ignored   # with the real model
+cargo test --release -- --ignored   # needs the model, run `wehavethat index` once first
 ```
 
 ## License
 
-[GPL-3.0](LICENSE). It covers wehavethat itself, not the code you check with it. The model is [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) by Google, under Apache 2.0.
+[GPL-3.0](LICENSE). That covers wehavethat, not the code you check with it. The model is [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) by Google, under Apache 2.0.
