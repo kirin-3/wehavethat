@@ -2,48 +2,34 @@
 
 Claude Code loves writing a function your repo already has. wehavethat catches it in the act and shows it the old one.
 
-It runs on your own machine and indexes every function in the repo. When Claude adds or rewrites a function that's too close to an existing one, this lands next to the tool result:
+![Claude writes formatAge, wehavethat points at the existing formatRelativeAge, and Claude uses that one](docs/demo.svg)
 
-````
-wehavethat: this repo may already have what you just wrote.
+That's from a real session with Sonnet. The warning only named `formatAge`, but Claude opened the file, found a size formatter in there too, and threw out both of its own.
 
-New: human_bytes (src/report.py:1)
-Existing: format_size (src/sizes.py:1)
-```
-<the code of format_size>
-```
+- It runs on your machine. There's no account and no API key, and your code never leaves it.
+- It never blocks an edit, and it stays quiet when it finds nothing.
+- It reads Python, TypeScript, JavaScript, Rust and the script part of `.vue` files.
 
-If the existing function does the same job, use it instead of a second copy, and move it
-somewhere shared if you have to. If it doesn't, carry on.
-````
-
-It never blocks an edit. If it finds nothing, it stays quiet.
-
-It reads Python, TypeScript, JavaScript, Rust and the script part of `.vue` files. Linux only for now. There's no account and no API key, and your code stays on your machine.
+Linux only for now.
 
 ## Install
 
-There are no prebuilt binaries, so you build it yourself. On Arch:
+You build it yourself, there are no prebuilt binaries yet. On Arch, with a GPU:
 
 ```sh
-sudo pacman -S --needed rust cmake clang git
+sudo pacman -S --needed rust cmake clang git vulkan-headers spirv-headers shaderc
 git clone https://github.com/kirin-3/wehavethat
 cd wehavethat
-cargo install --path .
-```
-
-If you have a GPU, use the Vulkan build. The first index of a big repo takes about 2 minutes with it, and about 2 hours on a small CPU.
-
-```sh
-sudo pacman -S --needed vulkan-headers spirv-headers shaderc
 cargo install --path . --features vulkan
 ```
+
+No GPU? Leave out `--features vulkan` and the last 3 packages. It works the same, but the first index of a big repo can take hours instead of minutes.
 
 On other distros you need Rust, a C++ compiler, CMake and libclang, plus the Vulkan headers, SPIR-V headers and `glslc` for the GPU build.
 
 The program ends up in `~/.cargo/bin`, so that has to be on your `PATH`.
 
-## Turn it on in a repo
+## Use it
 
 ```sh
 cd your-repo
@@ -52,11 +38,9 @@ wehavethat on
 
 The first run downloads the model (EmbeddingGemma 2, 310 MB) and reads every function in the repo. You can stop it halfway and run it again later, it picks up where it was.
 
-Warnings start with your next Claude Code session. The hooks go into `.claude/settings.local.json`, so only you get them. `wehavethat off` takes them out again.
+Warnings start with your next Claude Code session. The hooks go into `.claude/settings.local.json`, so only you get them.
 
-## Commands
-
-| | |
+| Command | |
 |---|---|
 | `wehavethat on` / `off` | Turn the warnings on or off in this repo |
 | `wehavethat scan` | List the functions that already repeat each other |
@@ -64,38 +48,48 @@ Warnings start with your next Claude Code session. The hooks go into `.claude/se
 | `wehavethat check A..B` | Check what B added since A, like `main..my-branch` |
 | `wehavethat index` | Read new functions into the index without turning anything on |
 
-`scan` and `check` also take `--json`.
+`scan` and `check` don't need Claude Code, and both take `--json`. Start with `scan` if you're curious what's already in there.
 
-Try `scan` first if you're curious. It works without Claude Code, and on my own project it found 361 groups.
+## Why I made another one
+
+There are good tools for this already. But I wanted one that finds copies even when they're written differently, warns by itself while Claude works, and reads `.vue` files, because wLib's whole UI is Vue. I couldn't find one that does all of that.
+
+| Tool | Compares meaning with vectors | Warns by itself while the agent works | What was missing for me |
+|---|---|---|---|
+| [twin](https://github.com/Anggel7x/twin) | Yes, local | Yes | No Rust or `.vue`, doesn't see edits made through Bash, always names a closest match |
+| [Slopo](https://github.com/rafal-qa/slopo) | Yes, API or local | No, you run a skill | No `.vue` |
+| [Deslop](https://github.com/Nimblesite/Deslop) | Optional, through Ollama | No, the agent is told to call it | The agent has to remember, and no `.vue` |
+| [seenit](https://github.com/arjunmukeshh/seenit) | No, compares structure | Yes, before a write | Finds copies but not rewrites, and only checks writes over a dozen lines |
+
+Only twin was tried out. The rest comes from their READMEs in December 2026, so check them yourself, they may have changed.
+
+They also do things wehavethat can't. twin stops an exact copy before it's written, the other 3 know a lot more languages, and none of the 4 is tied to Linux.
 
 ## Does it work?
 
-Mostly. I tested it on 2 of my own projects: [wLib](https://github.com/kirin-3/wLib), a game manager in Python and Vue with about 12,500 functions big enough to index, and a Discord bot in Rust with about 5,000. Nobody else's code has been measured yet.
+Mostly. I replayed the history of 2 of my own projects, and Claude read both functions of every warning to judge if they were real copies.
 
-**Are the warnings right?** On wLib, about 4 out of 5 times. Replaying its last 200 code commits gave 139 warnings. Claude then read both functions of every pair and judged 112 of them to be real copies.
+| | [wLib](https://github.com/kirin-3/wLib) | A Discord bot |
+|---|---|---|
+| Language | Python and Vue | Rust |
+| Functions in the index | about 12,500 | about 5,000 |
+| Code commits replayed | 200 | 97 |
+| Warnings | 139 | 35 |
+| Real copies | **112 (81%)** | **19 (54%)**, plus 4 you could argue about |
 
-| Warnings | Real copies |
-|---|---|
-| Exact copies | 22 of 22 |
-| Pairs used to tune the limits | 48 of 57 |
-| Pairs not used for tuning | 42 of 60 |
-| **All** | **112 of 139 (81%)** |
+So it's good on wLib and so-so on the Rust bot, where the wrong warnings are mostly functions that use the same library calls for different jobs.
 
-Leave out the pairs it was tuned on and it's 64 of 82 (78%).
+Take both with a bit of salt. The limits were set with some of the wLib pairs (without those it's 78%), and I fixed 2 kinds of false alarms in the bot before counting. Nobody else's code has been measured yet.
 
-The Rust bot does worse. Its last 97 code commits gave 35 warnings, judged the same way: 19 clear copies, 4 you could argue about, and 12 wrong ones. The wrong ones mostly use the same library calls for different jobs.
+**It misses some.** I had 10 wLib functions rewritten in a different style, and it caught 7. One it missed was a folder size function that used `os.scandir` where the original had `os.walk`.
 
-And that's after a fix. A third of the warnings used to be trait methods and functions with nothing in them, which are now skipped.
+**Claude listens, so far.** In 3 short Sonnet sessions, 2 got a warning, and both swapped their copy for the existing function. The third searched the repo first and needed no help.
 
-**What does it miss?** Some. In a small test on wLib with 10 existing functions rewritten in a different style, it caught 7. One of the 3 misses was a folder size function that used `os.scandir` where the original had `os.walk`. It gave no false alarms on 5 new functions.
-
-**Does Claude listen?** So far, yes. In 3 short Sonnet sessions, 2 got a warning, and both swapped their copy for the existing function. The third searched the repo first and needed no help. A second copy in one of them, a SHA-256 helper, slipped through without a warning.
-
-One session also moved the old function to a shared file, so expect a diff to sometimes touch files you didn't mention.
+One of them also moved the old function to a shared file, so a diff can touch files you didn't mention.
 
 ## Speed
 
-Both columns are wLib.
+Measured on wLib:
 
 | | Ryzen 7 5800X3D, RX 5700 XT | 4-core cloud CPU, no GPU |
 |---|---|---|
@@ -112,12 +106,12 @@ A small server keeps the model in memory, about 450 to 580 MB with wLib loaded. 
 
 A pair has to pass two checks:
 
-1. The vectors of the two functions are close. That finds copies with other names and a different shape, but also functions that only look alike.
-2. They use the same outside names, texts and numbers. Rare ones count more, so sharing `"KB"` says a lot more than sharing `len`.
+1. **The code is close in meaning.** Each function is turned into a vector, and the vectors are compared. That finds copies with other names and a different shape, but also functions that only look alike.
+2. **They use the same things.** The same outside names, texts and numbers. Rare ones count more, so sharing `"KB"` says a lot more than sharing `len`.
 
-It only looks across files, so 2 similar functions in the same file are fine. It also never compares languages that can't share code, or 2 versions of the same Rust trait method, since every type has to write its own.
+Some pairs are never compared: functions in the same file, functions in languages that can't share code, and 2 versions of the same Rust trait method, since every type has to write its own.
 
-Code you moved or renamed in one step doesn't count as new. Neither does anything from a `git pull`, `checkout` or `merge`, or what you edit yourself between messages. If 2 sessions work in the same folder and it can't tell who wrote something, neither gets a warning.
+It also has to be new. Code you moved or renamed in one step doesn't count, and neither does anything from a `git pull`, `checkout` or `merge`, or what you edit yourself between messages. If 2 sessions work in the same folder and it can't tell who wrote something, neither gets a warning.
 
 ## Leaving things out
 
@@ -128,9 +122,16 @@ Tests and tiny functions are always skipped. So are functions that only return a
 
 ## What it leaves on your disk
 
-The model and the vectors are in `~/.local/share/wehavethat`. Delete that folder to start over. All repos and worktrees share it, so the same code is only read once.
+The model and the vectors are in `~/.local/share/wehavethat`, shared by all your repos and worktrees. The same code is only read once.
 
 The server starts with a session and quits after an hour of nothing to do. If it's down or takes longer than 3 seconds, Claude carries on without it, and a late warning comes with the next step.
+
+To get rid of everything, run `wehavethat off` in each repo, then:
+
+```sh
+cargo uninstall wehavethat
+rm -r ~/.local/share/wehavethat
+```
 
 ## Tests
 
