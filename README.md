@@ -26,7 +26,7 @@ It needs the Vulkan loader: `vulkan-icd-loader` on Arch, `libvulkan1` on Debian 
 
 No GPU? Leave out `-vulkan` everywhere, then you don't need the loader either. It works the same, but the first index of a big repo can take hours instead of minutes.
 
-Both are for x86-64 CPUs with AVX2 (Intel from about 2013, AMD from about 2015) and distros with glibc 2.36 or newer, like Debian 12 or Ubuntu 24.04. `~/.local/bin` has to be on your `PATH`.
+Both are for x86-64 CPUs with AVX2 (Intel from about 2013, AMD from about 2015) and distros with glibc 2.34 or newer, like Debian 12 or Ubuntu 22.04. `~/.local/bin` has to be on your `PATH`.
 
 ### Build it yourself
 

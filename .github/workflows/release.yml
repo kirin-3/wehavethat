@@ -19,7 +19,7 @@ jobs:
           - name: wehavethat-linux-x86_64-vulkan
             features: --features vulkan
     runs-on: ubuntu-24.04
-    # The oldest distro with a glslc package. The program needs its glibc (2.36) or a newer one.
+    # The oldest distro with a glslc package, so the program also starts on older systems.
     container: debian:12
     timeout-minutes: 60
     env:
@@ -103,7 +103,7 @@ jobs:
         include:
           - image: debian:12
             vulkan: apt-get update -qq && apt-get install -yqq libvulkan1
-          - image: ubuntu:24.04
+          - image: ubuntu:22.04
             vulkan: apt-get update -qq && apt-get install -yqq libvulkan1
           - image: fedora:latest
             vulkan: dnf install -yq vulkan-loader
