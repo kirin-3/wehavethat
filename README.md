@@ -67,25 +67,34 @@ They also do things wehavethat can't. twin stops an exact copy before it's writt
 
 ## Does it work?
 
-Mostly. I replayed the history of 2 of my own projects, and Claude read both functions of every warning to judge if they were real copies.
+When it warns, mostly yes. But it also misses a lot.
 
-| | [wLib](https://github.com/kirin-3/wLib) | A Discord bot |
-|---|---|---|
-| Language | Python and Vue | Rust |
-| Functions in the index | about 12,500 | about 5,000 |
-| Code commits replayed | 200 | 97 |
-| Warnings | 139 | 35 |
-| Real copies | **112 (81%)** | **19 (54%)**, plus 4 you could argue about |
+**Are the warnings right?** I replayed the history of 3 projects: 2 of my own, and [hoppscotch](https://github.com/hoppscotch/hoppscotch), which I have nothing to do with. Claude read both functions of every warning to judge if they were real copies.
 
-So it's good on wLib and so-so on the Rust bot, where the wrong warnings are mostly functions that use the same library calls for different jobs.
+| | [wLib](https://github.com/kirin-3/wLib) | hoppscotch | A Discord bot |
+|---|---|---|---|
+| Language | Python and Vue | TypeScript and Vue | Rust |
+| Functions in the index | about 12,500 | about 6,000 | about 5,000 |
+| Code commits replayed | 200 | 200 | 97 |
+| Warnings | 139 | 233 | 35 |
+| Real copies | **112 (81%)** | **146 (63%)** | **19 (54%)** |
+| You could argue about it | not counted apart | 42 (18%) | 4 (11%) |
 
-Take both with a bit of salt. The limits were set with some of the wLib pairs (without those it's 78%), and I fixed 2 kinds of false alarms in the bot before counting. Nobody else's code has been measured yet.
+One hoppscotch commit copied a whole folder of components and gave 102 of its warnings. Without it, 56 of 131 are real copies (43%) and 38 more are arguable. Those are mostly the same code for REST and GraphQL, or for users and teams.
 
-**It misses some.** I had 10 wLib functions rewritten in a different style, and it caught 7. One it missed was a folder size function that used `os.scandir` where the original had `os.walk`.
+The wLib number flatters it a bit, because the limits were set with some of those pairs. Without them it's 78%. I also fixed 2 kinds of false alarms in the bot before counting.
 
-**Claude listens, so far.** In 3 short Sonnet sessions, 2 got a warning, and both swapped their copy for the existing function. The third searched the repo first and needed no help.
+**Does Claude listen?** Yes, every time so far. I gave Sonnet 13 small tasks in wLib and hoppscotch, each one needing something the repo already had. It got a warning in 5 of them, and all 5 times it dropped its own version and used the existing code.
 
-One of them also moved the old function to a shared file, so a diff can touch files you didn't mention.
+My favorite: it searched wLib for a function that cleans up folder names, opened the file that has one, and still wrote its own. Then the warning came, and it used the old one.
+
+In 4 of those 5 it also moved the old function to a shared file, so expect a diff to touch files you didn't mention.
+
+**What does it miss?** More than I'd like. In the last 10 of those sessions, 9 wrote something the repo already had, and only 3 got a warning. It has a hard time when the copy is a few lines inside a bigger function, or when it's written in a very different way.
+
+It does better on whole functions. I had 10 from wLib rewritten in a different style, and it caught 7.
+
+So it's a safety net with holes in it. Don't count on it to find everything.
 
 ## Speed
 
