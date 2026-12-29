@@ -1,0 +1,148 @@
+name: Release
+
+# A tag like v0.1.0 makes a release. Started by hand it only builds and tests.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - name: wehavethat-linux-x86_64
+            features: ""
+          - name: wehavethat-linux-x86_64-vulkan
+            features: --features vulkan
+    runs-on: ubuntu-24.04
+    # The oldest distro with a glslc package. The program needs its glibc (2.36) or a newer one.
+    container: debian:12
+    timeout-minutes: 60
+    env:
+      # Replaces target-cpu=native from .cargo/config.toml, which only fits the CPU it was built
+      # on. This one fits Intel from 2013 and AMD from 2015 on, and still has AVX2.
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      VULKAN_HEADERS: vulkan-sdk-1.4.370.0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install the build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates cmake curl git jq libclang-dev
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install the Vulkan tools
+        if: matrix.features
+        run: |
+          apt-get install -y --no-install-recommends glslc libvulkan-dev
+          # The headers in Debian 12 are too old for llama.cpp.
+          for repo in Vulkan-Headers SPIRV-Headers; do
+            git clone --depth 1 --branch "$VULKAN_HEADERS" "https://github.com/KhronosGroup/$repo" "/tmp/$repo"
+            cmake -S "/tmp/$repo" -B "/tmp/$repo/build"
+            cmake --install "/tmp/$repo/build"
+          done
+
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag fits the version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "Cargo.toml says $version"; exit 1; }
+
+      - name: Build
+        run: cargo build --release --locked ${{ matrix.features }}
+
+      # The hook tests use the real model. `index` downloads it.
+      - name: Test
+        run: |
+          git config --global --add safe.directory "$PWD"
+          target/release/wehavethat index
+          cargo test --release --locked ${{ matrix.features }} -- --include-ignored
+
+      - name: Pack
+        run: |
+          dir="${{ matrix.name }}"
+          mkdir -p "$dir/licenses"
+          cp target/release/wehavethat README.md LICENSE "$dir"
+          # The licenses of everything that is built in, llama.cpp too.
+          cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu |
+            jq -r '.packages[] | select(.source) | "\(.name)-\(.version) \(.manifest_path)"' |
+            while read -r name manifest; do
+              find "$(dirname "$manifest")" -maxdepth 2 -type f \
+                \( -iname 'license*' -o -iname 'copying*' -o -iname 'notice*' \) -print0 |
+                while IFS= read -r -d '' file; do
+                  mkdir -p "$dir/licenses/$name"
+                  cp --backup=numbered "$file" "$dir/licenses/$name/"
+                done
+            done
+          test -n "$(ls "$dir"/licenses/llama-cpp-sys-2-*)"
+          tar czf "$dir.tar.gz" "$dir"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+  # Does it start on a distro that has none of the build tools?
+  try:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        include:
+          - image: debian:12
+            vulkan: apt-get update -qq && apt-get install -yqq libvulkan1
+          - image: ubuntu:24.04
+            vulkan: apt-get update -qq && apt-get install -yqq libvulkan1
+          - image: fedora:latest
+            vulkan: dnf install -yq vulkan-loader
+          - image: archlinux:latest
+            vulkan: pacman -Sy --noconfirm vulkan-icd-loader
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: for file in *.tar.gz; do tar xzf "$file"; done
+      # llama.cpp needs the C++ library, which the bare images of some distros leave out.
+      - name: Start both programs
+        env:
+          IMAGE: ${{ matrix.image }}
+          VULKAN: ${{ matrix.vulkan }}
+        run: |
+          docker run --rm -v "$PWD:/w:ro" "$IMAGE" sh -c "
+            set -e
+            if command -v apt-get >/dev/null; then apt-get update -qq; apt-get install -yqq libstdc++6; fi
+            if command -v dnf >/dev/null; then dnf install -yq libstdc++; fi
+            /w/wehavethat-linux-x86_64/wehavethat --version
+            $VULKAN >/dev/null
+            /w/wehavethat-linux-x86_64-vulkan/wehavethat --version"
+
+  release:
+    needs: [build, try]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: Make the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum -- *.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes -- *.tar.gz SHA256SUMS
