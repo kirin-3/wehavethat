@@ -174,7 +174,13 @@ fn check(range: Option<&str>, json: bool) -> Result<()> {
     } else {
         let before = fresh.iter().filter_map(|f| f.before.clone());
         let vectors = embed(&funcs.iter().cloned().chain(before).collect::<Vec<_>>())?;
-        matcher::find(&fresh, &funcs, &vectors)
+        let mut engine = Engine::open()?;
+        matcher::find(&fresh, &funcs, &vectors, &mut |parts| {
+            engine::fetch_model()?;
+            let mut vectors = Vectors::new();
+            engine.embed_all(parts.into_iter(), &mut vectors, |_, _| {})?;
+            Ok(vectors)
+        })?
     };
     if json {
         print(&format!("{}\n", report::matches_json(&matches)));

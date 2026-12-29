@@ -295,9 +295,19 @@ impl Server {
         let result = lock(&self.engine).embed_all(needed.into_iter(), &mut vectors, |_, _| {});
         self.urgent.fetch_sub(1, Ordering::SeqCst);
         result?;
-        let mut known = lock(&self.vectors);
-        known.extend(vectors);
-        Ok(matcher::find(fresh, all, &known))
+        let known = {
+            let mut known = lock(&self.vectors);
+            known.extend(vectors);
+            // The vectors are shared, so this copies little. Others can go on meanwhile.
+            known.clone()
+        };
+        matcher::find(fresh, all, &known, &mut |parts| {
+            let mut vectors = Vectors::new();
+            self.urgent.fetch_add(1, Ordering::SeqCst);
+            let result = lock(&self.engine).embed_all(parts.into_iter(), &mut vectors, |_, _| {});
+            self.urgent.fetch_sub(1, Ordering::SeqCst);
+            result.map(|()| vectors)
+        })
     }
 
     fn stop(&self, request: &Request, repo: &Mutex<Repo>) -> Response {

@@ -20,6 +20,14 @@ fn place(func: &Func) -> String {
     )
 }
 
+/// Where the new code is: a function, or some lines of it.
+fn new_place(m: &Match) -> String {
+    match &m.part {
+        Some(part) => format!("lines {}-{} of {}", part.line, part.end, place(&m.func)),
+        None => place(&m.func),
+    }
+}
+
 /// The text for the agent, or `None` if there is nothing to say.
 pub fn message(matches: &[Match]) -> Option<String> {
     if matches.is_empty() {
@@ -27,14 +35,14 @@ pub fn message(matches: &[Match]) -> Option<String> {
     }
     let mut out = String::from("wehavethat: this repo may already have what you just wrote.\n");
     for m in matches.iter().take(SHOWN) {
-        out += &format!("\nNew: {}\nExisting: {}\n", place(&m.func), place(&m.like));
+        out += &format!("\nNew: {}\nExisting: {}\n", new_place(m), place(&m.like));
         out += &format!("```\n{}\n```\n", excerpt(&m.like.code));
     }
     if matches.len() > SHOWN {
         out += "\nAlso:\n";
     }
     for m in matches.iter().take(NAMED).skip(SHOWN) {
-        out += &format!("{} is like {}\n", place(&m.func), place(&m.like));
+        out += &format!("{} is like {}\n", new_place(m), place(&m.like));
     }
     if matches.len() > NAMED {
         out += &format!("and {} more.\n", matches.len() - NAMED);
@@ -61,7 +69,7 @@ pub fn matches(matches: &[Match]) -> String {
     let one = |m: &Match| {
         format!(
             "{}\n  is like {}  {:.2}\n\n",
-            place(&m.func),
+            new_place(m),
             place(&m.like),
             m.score
         )
@@ -89,7 +97,15 @@ fn func_json(func: &Func) -> Value {
 }
 
 pub fn matches_json(matches: &[Match]) -> Value {
-    let one = |m: &Match| json!({"score": m.score, "new": func_json(&m.func), "existing": func_json(&m.like)});
+    let one = |m: &Match| {
+        let mut out = json!({
+            "score": m.score, "new": func_json(&m.func), "existing": func_json(&m.like),
+        });
+        if let Some(part) = &m.part {
+            out["part"] = json!({"line": part.line, "end": part.end, "code": part.code});
+        }
+        out
+    };
     matches.iter().map(one).collect()
 }
 

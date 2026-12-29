@@ -84,13 +84,25 @@ One hoppscotch commit copied a whole folder of components and gave 102 of its wa
 
 The wLib number flatters it a bit, because the limits were set with some of those pairs. Without them it's 78%. I also fixed 2 kinds of false alarms in the bot before counting.
 
-**Does Claude listen?** Yes, every time so far. I gave Sonnet 13 small tasks in wLib and hoppscotch, each one needing something the repo already had. It got a warning in 5 of them, and all 5 times it dropped its own version and used the existing code.
+That table is from before wehavethat could look at parts of a function. It now also warns when a few lines inside a new function repeat a whole existing one, and when 2 functions mean nearly the same but use other texts. On the same commits that adds 130 warnings, and they're less reliable:
+
+| Added by that | wLib | hoppscotch | A Discord bot |
+|---|---|---|---|
+| Warnings | 51 | 48 | 31 |
+| Real copies | **29 (57%)** | **20 (42%)** | **13 (42%)** |
+| You could argue about it | 17 (33%) | 17 (35%) | 7 (23%) |
+
+I set the limits for it while looking at commits from all 3, so expect a bit worse in your repo.
+
+**Does Claude listen?** Yes, every time so far. I gave Sonnet 25 small tasks in wLib and hoppscotch, each one needing something the repo already had. It got a warning in 8 of them, and all 8 times it dropped its own version and used the existing code.
 
 My favorite: it searched wLib for a function that cleans up folder names, opened the file that has one, and still wrote its own. Then the warning came, and it used the old one.
 
-In 4 of those 5 it also moved the old function to a shared file, so expect a diff to touch files you didn't mention.
+In 7 of those 8 it also moved the old function to a shared file, so expect a diff to touch files you didn't mention.
 
-**What does it miss?** More than I'd like. In the last 10 of those sessions, 9 wrote something the repo already had, and only 3 got a warning. It has a hard time when the copy is a few lines inside a bigger function, or when it's written in a very different way.
+**What does it miss?** More than I'd like. In the last 12 of those sessions, 10 wrote something the repo already had, and only 3 got a warning. Looking at parts of functions didn't change that number.
+
+It has a hard time when the same job is done in a very different way. wLib reads the command of a `.desktop` file character by character, for example, and Sonnet did it with `shlex`.
 
 It does better on whole functions. I had 10 from wLib rewritten in a different style, and it caught 7.
 
@@ -107,6 +119,8 @@ Measured on wLib:
 | Hook, one new function | about 37 ms | 335 ms |
 | `scan` | 0.8 s | 16 s |
 
+Comparing the parts of a function takes longer, but it only happens when the function uses most of what another one does. With 2 new functions in one go, one of them like that, a hook took about 107 ms on the GPU. With no GPU and only 4 cores of that Ryzen it took 2.3 s.
+
 The first new function of a session can take a bit longer (153 ms on the GPU).
 
 A small server keeps the model in memory, about 450 to 580 MB with wLib loaded. 300 MB of that is the model file, which the system can drop when it needs the room.
@@ -117,6 +131,8 @@ A pair has to pass two checks:
 
 1. **The code is close in meaning.** Each function is turned into a vector, and the vectors are compared. That finds copies with other names and a different shape, but also functions that only look alike.
 2. **They use the same things.** The same outside names, texts and numbers. Rare ones count more, so sharing `"KB"` says a lot more than sharing `len`.
+
+If a new function isn't like any other, the same goes for the parts of it: a few statements in a row that could be a function of their own. A part has to cover most of what the existing function uses.
 
 Some pairs are never compared: functions in the same file, functions in languages that can't share code, and 2 versions of the same Rust trait method, since every type has to write its own.
 

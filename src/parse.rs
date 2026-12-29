@@ -185,8 +185,8 @@ fn vue_scripts(src: &str) -> Vec<Script> {
     out
 }
 
-fn parse_part(path: &Arc<str>, src: &str, lang: Lang, line0: usize, out: &mut Vec<Func>) {
-    let (language, group): (Language, _) = match lang {
+fn language_of(lang: Lang) -> (Language, Group) {
+    match lang {
         Lang::Python => (tree_sitter_python::LANGUAGE.into(), Group::Python),
         Lang::Js | Lang::Vue => (tree_sitter_javascript::LANGUAGE.into(), Group::Js),
         Lang::Ts => (
@@ -195,7 +195,142 @@ fn parse_part(path: &Arc<str>, src: &str, lang: Lang, line0: usize, out: &mut Ve
         ),
         Lang::Tsx => (tree_sitter_typescript::LANGUAGE_TSX.into(), Group::Js),
         Lang::Rust => (tree_sitter_rust::LANGUAGE.into(), Group::Rust),
+    }
+}
+
+/// The parts of a function that could be a function of their own: every run of statements
+/// in it that has at least `min_tokens` and is at most nine tenths of it. That can be the whole
+/// body, because a copy with other parameters is alike only there. Each comes as a `Func`
+/// with the lines, the code and the uses of that part.
+pub fn pieces(func: &Func, min_tokens: usize) -> Vec<Func> {
+    let lang = lang_of(&func.path).unwrap_or(Lang::Ts);
+    // A script in a .vue file can be either, and TypeScript reads both.
+    let lang = if let Lang::Vue = lang { Lang::Ts } else { lang };
+    let (language, group) = language_of(lang);
+    let mut parser = Parser::new();
+    parser
+        .set_language(&language)
+        .expect("grammar matches the parser");
+    if let Some(out) = pieces_in(&mut parser, func, &func.code, 0, min_tokens) {
+        return out;
+    }
+    if group != Group::Js {
+        return vec![];
+    }
+    // A method doesn't parse outside of a class.
+    let class = format!("class X {{\n{}\n}}", func.code);
+    pieces_in(&mut parser, func, &class, 1, min_tokens).unwrap_or_default()
+}
+
+/// `None` if the source can't be read. It starts `extra` lines above the function.
+fn pieces_in(
+    parser: &mut Parser,
+    func: &Func,
+    src: &str,
+    extra: usize,
+    min_tokens: usize,
+) -> Option<Vec<Func>> {
+    /// More statements than this are a list of steps, not one job.
+    const MAX_RUN: usize = 8;
+    let tree = parser.parse(src, None)?;
+    if tree.root_node().has_error() {
+        return None;
+    }
+    let node = first_function(tree.root_node())?;
+    let walk = Walk {
+        path: &func.path,
+        src,
+        group: func.group,
+        line0: 0,
+        out: &mut vec![],
     };
+    let own = walk.own_names(node);
+    let mut out = vec![];
+    let mut stack = vec![node.child_by_field_name("body")?];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        stack.extend(&children);
+        if !matches!(node.kind(), "block" | "statement_block") {
+            continue;
+        }
+        let steps: Vec<_> = children
+            .into_iter()
+            .filter(|n| !n.kind().contains("comment"))
+            .map(|n| (n, walk.contents(n, &own)))
+            .collect();
+        for from in 0..steps.len() {
+            let (mut uses, mut changes, mut tokens) = (vec![], vec![], 0);
+            for (last, step) in steps[from..].iter().take(MAX_RUN) {
+                uses.extend(&step.0);
+                changes.extend(&step.1);
+                tokens += step.2;
+                // Nearly all of the function is no part of it.
+                if tokens * 10 > func.tokens * 9 {
+                    break;
+                }
+                if tokens < min_tokens {
+                    continue;
+                }
+                let first = steps[from].0;
+                let code = dedent_range(src, first.start_byte(), last.end_byte());
+                let key = short(Sha256::digest(&code));
+                let mut piece = Func {
+                    path: func.path.clone(),
+                    name: func.name.clone(),
+                    owner: func.owner.clone(),
+                    line: func.line + first.start_position().row - extra,
+                    end: func.line + last.end_position().row - extra,
+                    group: func.group,
+                    code,
+                    key,
+                    tokens,
+                    body: key,
+                    uses: uses.clone(),
+                    changes: changes.clone(),
+                    implements: func.implements.clone(),
+                    stub: false,
+                    test: func.test,
+                    intended: func.intended,
+                };
+                for list in [&mut piece.uses, &mut piece.changes] {
+                    list.sort_unstable();
+                    list.dedup();
+                }
+                out.push(piece);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn first_function(root: Node) -> Option<Node> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let function = matches!(
+            node.kind(),
+            "function_definition"
+                | "function_item"
+                | "function_declaration"
+                | "generator_function_declaration"
+                | "method_definition"
+                | "arrow_function"
+                | "function_expression"
+                | "generator_function"
+        );
+        if function && node.child_by_field_name("body").is_some() {
+            return Some(node);
+        }
+        let from = stack.len();
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+        stack[from..].reverse();
+    }
+    None
+}
+
+fn parse_part(path: &Arc<str>, src: &str, lang: Lang, line0: usize, out: &mut Vec<Func>) {
+    let (language, group) = language_of(lang);
     let mut parser = Parser::new();
     parser
         .set_language(&language)
@@ -461,6 +596,26 @@ impl Walk<'_> {
         }
     }
 
+    /// What a statement uses, what it changes, and how many tokens it has.
+    fn contents(&self, node: Node, own: &HashSet<&str>) -> (Vec<u64>, Vec<u64>, usize) {
+        let (mut uses, mut changes, mut tokens) = (vec![], vec![], 0);
+        let mut stack = vec![node];
+        while let Some(node) = stack.pop() {
+            if node.kind().contains("comment") {
+                continue;
+            }
+            self.uses(node, own, &mut uses);
+            changes.extend(self.changed(node, own));
+            if node.child_count() == 0 || is_string(node) {
+                tokens += 1;
+            } else {
+                let mut cursor = node.walk();
+                stack.extend(node.children(&mut cursor));
+            }
+        }
+        (uses, changes, tokens)
+    }
+
     /// The variable from outside that `open.value = 1`, `count += 1` or `list[0] = x` changes.
     fn changed(&self, node: Node, own: &HashSet<&str>) -> Option<u64> {
         let field = match node.kind() {
@@ -560,6 +715,11 @@ fn named_by<'t>(
         ("arguments", _) if first => around.named_by.filter(|by| by.in_call),
         _ => None,
     }
+}
+
+/// What `Func::uses` has for a function that calls this name.
+pub fn name_use(name: &str) -> u64 {
+    hash(0, name)
 }
 
 fn hash(kind: u8, text: &str) -> u64 {
@@ -709,13 +869,16 @@ fn is_work(kind: &str) -> bool {
 
 /// The source of a node without the indentation its first line has.
 fn dedent(src: &str, node: Node) -> String {
-    let start = node.start_byte();
+    dedent_range(src, node.start_byte(), node.end_byte())
+}
+
+fn dedent_range(src: &str, start: usize, end: usize) -> String {
     let line_start = src[..start].rfind('\n').map_or(0, |i| i + 1);
     let indent: String = src[line_start..start]
         .chars()
         .take_while(|c| c.is_whitespace())
         .collect();
-    let code = &src[node.byte_range()];
+    let code = &src[start..end];
     if indent.is_empty() {
         return code.to_string();
     }
@@ -1049,6 +1212,49 @@ const size = (bytes: number): string => {
             ),
             0
         );
+    }
+
+    #[test]
+    fn pieces_of_a_function() {
+        let func = one(
+            "a.py",
+            "\n\ndef f(path, out):\n    h = sha256()\n    with open(path) as file:\n        h.update(file.read())\n    save(out, h.hexdigest(), 'done')\n    tell(out)\n",
+        );
+        let pieces = pieces(&func, 15);
+        let lines: Vec<_> = pieces.iter().map(|p| (p.line, p.end)).collect();
+        assert!(lines.contains(&(4, 6)), "{lines:?}");
+        // One token of it is too little, and the whole function is no part.
+        assert!(!lines.contains(&(4, 4)), "{lines:?}");
+        assert!(lines.iter().all(|l| l.0 > 3), "{lines:?}");
+        let hash = pieces.iter().find(|p| (p.line, p.end) == (4, 6)).unwrap();
+        let alone = one(
+            "b.py",
+            "def g(name):\n    d = sha256()\n    with open(name) as f:\n        d.update(f.read())\n",
+        );
+        assert_eq!(hash.uses, alone.uses);
+        assert!(hash.code.starts_with("h = sha256()\nwith open"));
+    }
+
+    #[test]
+    fn pieces_of_methods_and_closures() {
+        for (path, src) in [
+            (
+                "a.ts",
+                "class A {\n  private f(a: string): B {\n    const b = go(a, 1);\n    return b.c(2);\n  }\n}",
+            ),
+            (
+                "a.vue",
+                "<script setup>\nconst f = computed(() => {\n  const b = go(a, 1);\n  return b.c(2);\n})\n</script>",
+            ),
+            (
+                "a.rs",
+                "impl A {\n    fn f(&self) -> B {\n        let b = go(self, 1);\n        b.c(2)\n    }\n}",
+            ),
+        ] {
+            let func = one(path, src);
+            let pieces = pieces(&func, 5);
+            assert!(pieces.iter().any(|p| (p.line, p.end) == (3, 3)), "{path}");
+        }
     }
 
     #[test]
