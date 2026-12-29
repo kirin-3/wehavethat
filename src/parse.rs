@@ -47,7 +47,10 @@ pub struct Func {
     /// The variables from outside that it changes, like the state of a component. Functions
     /// that change different ones can't stand in for each other. Hashed and sorted.
     pub changes: Vec<u64>,
-    /// Nothing to reuse: an empty, abstract or constant function.
+    /// The trait whose method this is, as in `impl Trait for Type`, or "".
+    pub implements: String,
+    /// Nothing to reuse: an empty, abstract or constant function, or one that only passes
+    /// its parameters on.
     pub stub: bool,
     pub test: bool,
     pub intended: bool,
@@ -224,6 +227,8 @@ struct Walk<'a> {
 struct Around<'t> {
     /// The class, impl or object the node is in.
     owner: Rc<str>,
+    /// The trait, in `impl Trait for Type`.
+    implements: Rc<str>,
     test: bool,
     /// A comment right above says the copy is intended.
     intended: bool,
@@ -248,6 +253,7 @@ impl Walk<'_> {
             root,
             Around {
                 owner: "".into(),
+                implements: "".into(),
                 test,
                 intended: false,
                 named_by: None,
@@ -255,6 +261,7 @@ impl Walk<'_> {
         )];
         while let Some((node, around)) = stack.pop() {
             let mut owner = around.owner.clone();
+            let mut implements = around.implements.clone();
             match node.kind() {
                 "class_definition"
                 | "class_declaration"
@@ -269,10 +276,13 @@ impl Walk<'_> {
                     if let Some(name) = node.child_by_field_name("type") {
                         owner = self.text(name).into();
                     }
+                    let name = node.child_by_field_name("trait");
+                    implements = name.map_or("", |n| short_name(self.text(n))).into();
                 }
                 _ => {
                     if self.function(node, &around) {
                         owner = "".into();
+                        implements = "".into();
                     }
                 }
             }
@@ -310,6 +320,7 @@ impl Walk<'_> {
                         child,
                         Around {
                             owner: owner.clone(),
+                            implements: implements.clone(),
                             test,
                             intended: intended || wraps && around.intended,
                             named_by,
@@ -405,6 +416,7 @@ impl Walk<'_> {
             body: short(hasher.finalize()),
             uses,
             changes,
+            implements: around.implements.to_string(),
             stub: is_stub(body, docstring),
             test: around.test,
             intended,
@@ -592,7 +604,13 @@ fn docstring(body: Node) -> Option<Node> {
     is_doc.then_some(first)
 }
 
-/// True when the body is empty or a single statement that calls and computes nothing.
+/// `fmt::Display` and `Display` are the same trait, and so are `From<A>` and `From<B>`.
+fn short_name(path: &str) -> &str {
+    let path = path.split('<').next().unwrap_or(path).trim();
+    path.rsplit("::").next().unwrap_or(path)
+}
+
+/// True when the body is empty, or a single statement that computes nothing itself.
 fn is_stub(body: Node, docstring: Option<Node>) -> bool {
     let block = matches!(body.kind(), "block" | "statement_block");
     let mut cursor = body.walk();
@@ -606,10 +624,47 @@ fn is_stub(body: Node, docstring: Option<Node>) -> bool {
     match parts.as_slice() {
         [] => true,
         [one] => {
-            matches!(one.kind(), "raise_statement" | "throw_statement") || !does_something(*one)
+            matches!(one.kind(), "raise_statement" | "throw_statement")
+                || !does_something(*one)
+                || passes_on(*one)
         }
         _ => false,
     }
+}
+
+/// `return g(a, b)`: one call that gets nothing but names. There is nothing in it to share.
+/// `Ok(())` is the same to the parser.
+fn passes_on(statement: Node) -> bool {
+    let mut node = statement;
+    while matches!(
+        node.kind(),
+        "expression_statement"
+            | "return_statement"
+            | "return_expression"
+            | "await"
+            | "await_expression"
+            | "try_expression"
+    ) {
+        let Some(inner) = node.named_child(0) else {
+            return false;
+        };
+        node = inner;
+    }
+    if !matches!(node.kind(), "call" | "call_expression") {
+        return false;
+    }
+    let (Some(callee), Some(arguments)) = (
+        node.child_by_field_name("function"),
+        node.child_by_field_name("arguments"),
+    ) else {
+        return false;
+    };
+    let mut cursor = arguments.walk();
+    !does_something(callee)
+        && matches!(arguments.kind(), "arguments" | "argument_list")
+        && arguments
+            .named_children(&mut cursor)
+            .all(|a| matches!(a.kind(), "identifier" | "self" | "this" | "unit_expression"))
 }
 
 fn does_something(node: Node) -> bool {
@@ -782,6 +837,32 @@ async fn t2() { a() }
     }
 
     #[test]
+    fn trait_methods_know_their_trait() {
+        let src = "\
+impl Repo { fn a(&self) { fn inner() { b() } } }
+impl fmt::Display for Repo { fn fmt(&self) { fn inner() { b() } } }
+impl<T> From<Vec<T>> for Repo { fn from(a: Vec<T>) -> Self { b() } }
+trait Named { fn name(&self) { b() } }
+";
+        let funcs = parse("a.rs", src);
+        let mut traits: Vec<_> = funcs
+            .iter()
+            .map(|f| (f.name.as_str(), f.implements.as_str()))
+            .collect();
+        let mut expected = [
+            ("a", ""),
+            ("inner", ""),
+            ("fmt", "Display"),
+            ("inner", ""),
+            ("from", "From"),
+            ("name", ""),
+        ];
+        traits.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(traits, expected);
+    }
+
+    #[test]
     fn vue_scripts_keep_their_line_numbers() {
         let src = "\
 <template>
@@ -833,7 +914,26 @@ const size = (bytes: number): string => {
         ] {
             assert!(one("a.py", src).stub, "{src}");
         }
-        assert!(!one("a.py", "def f(a):\n    return g(a)\n").stub);
+        for (path, src) in [
+            ("a.py", "def f(a):\n    return g(a)\n"),
+            ("a.py", "async def f(self, a):\n    await self.b.g(a)\n"),
+            ("a.ts", "const f = async (a) => await g(a)"),
+            ("a.rs", "async fn f(a: A) -> R { x::g(a).await }"),
+            ("a.rs", "fn f(a: A) -> R { return g(a)?; }"),
+            ("a.rs", "fn f(a: A) -> R { Ok(()) }"),
+        ] {
+            assert!(one(path, src).stub, "{src}");
+        }
+        for (path, src) in [
+            ("a.py", "def f(a):\n    return g(a, 'b')\n"),
+            ("a.py", "def f(a):\n    return g(h(a))\n"),
+            ("a.py", "def f(a):\n    return h(a).g(a)\n"),
+            ("a.ts", "const f = (a) => a.map((b) => b + 1)"),
+            ("a.rs", "fn f(a: A) -> R { g(a.b) }"),
+            ("a.rs", "fn f(a: A) -> R { h(a); g(a) }"),
+        ] {
+            assert!(!one(path, src).stub, "{src}");
+        }
         assert!(
             !one(
                 "a.ts",

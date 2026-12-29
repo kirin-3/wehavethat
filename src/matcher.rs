@@ -89,6 +89,10 @@ fn judge(a: &Func, b: &Func, close: f32, rarity: &Rarity) -> Option<f32> {
     if close < MIN_SUM - SHARED_WEIGHT || a.group != b.group || a.path == b.path {
         return None;
     }
+    // Every type has to write the methods of a trait itself.
+    if !a.implements.is_empty() && a.implements == b.implements && a.name == b.name {
+        return None;
+    }
     if a.body == b.body {
         return Some(1.0);
     }
@@ -211,4 +215,33 @@ pub fn scan(all: &[Arc<Func>], vectors: &Vectors) -> Vec<Group> {
         score,
     };
     groups.into_iter().map(to_group).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse;
+
+    #[test]
+    fn methods_of_the_same_trait_are_not_copies() {
+        let func = |path: &str, header: &str, name: &str| {
+            let src = format!("{header} {{ fn {name}(&self) -> u8 {{ save(self.a, 7) }} }}");
+            parse(path, &src).pop().unwrap()
+        };
+        let like = |a: &Func, b: &Func| {
+            let rarity = Rarity {
+                seen: HashMap::new(),
+                funcs: 2,
+            };
+            judge(a, b, 1.0, &rarity).is_some()
+        };
+        let one = func("a.rs", "impl Module for A", "settings");
+        assert!(!like(
+            &one,
+            &func("b.rs", "impl core::Module for B", "settings")
+        ));
+        assert!(like(&one, &func("b.rs", "impl Module for B", "other")));
+        assert!(like(&one, &func("b.rs", "impl Other for B", "settings")));
+        assert!(like(&one, &func("b.rs", "impl B", "settings")));
+    }
 }

@@ -66,13 +66,13 @@ Warnings start with your next Claude Code session. The hooks go into `.claude/se
 
 `scan` and `check` also take `--json`.
 
-Try `scan` first if you're curious. It works without Claude Code, and on my own project it found 363 groups.
+Try `scan` first if you're curious. It works without Claude Code, and on my own project it found 361 groups.
 
 ## Does it work?
 
-Mostly. I tested it on [wLib](https://github.com/kirin-3/wLib), my game manager, which is Python and Vue with about 12,500 functions big enough to index. No other real repo has been measured yet.
+Mostly. I tested it on 2 of my own projects: [wLib](https://github.com/kirin-3/wLib), a game manager in Python and Vue with about 12,500 functions big enough to index, and a Discord bot in Rust with about 5,000. Nobody else's code has been measured yet.
 
-**Are the warnings right?** About 4 out of 5 times. Replaying wLib's last 200 code commits gave 139 warnings. Claude then read both functions of every pair and judged 112 of them to be real copies.
+**Are the warnings right?** On wLib, about 4 out of 5 times. Replaying its last 200 code commits gave 139 warnings. Claude then read both functions of every pair and judged 112 of them to be real copies.
 
 | Warnings | Real copies |
 |---|---|
@@ -83,7 +83,11 @@ Mostly. I tested it on [wLib](https://github.com/kirin-3/wLib), my game manager,
 
 Leave out the pairs it was tuned on and it's 64 of 82 (78%).
 
-**What does it miss?** Some. In a small test with 10 existing functions rewritten in a different style, it caught 7. One of the 3 misses was a folder size function that used `os.scandir` where the original had `os.walk`. It gave no false alarms on 5 new functions.
+The Rust bot does worse. Its last 97 code commits gave 35 warnings, judged the same way: 19 clear copies, 4 you could argue about, and 12 wrong ones. The wrong ones mostly use the same library calls for different jobs.
+
+And that's after a fix. A third of the warnings used to be trait methods and functions with nothing in them, which are now skipped.
+
+**What does it miss?** Some. In a small test on wLib with 10 existing functions rewritten in a different style, it caught 7. One of the 3 misses was a folder size function that used `os.scandir` where the original had `os.walk`. It gave no false alarms on 5 new functions.
 
 **Does Claude listen?** So far, yes. In 3 short Sonnet sessions, 2 got a warning, and both swapped their copy for the existing function. The third searched the repo first and needed no help. A second copy in one of them, a SHA-256 helper, slipped through without a warning.
 
@@ -111,13 +115,13 @@ A pair has to pass two checks:
 1. The vectors of the two functions are close. That finds copies with other names and a different shape, but also functions that only look alike.
 2. They use the same outside names, texts and numbers. Rare ones count more, so sharing `"KB"` says a lot more than sharing `len`.
 
-It only looks across files, so 2 similar functions in the same file are fine. It also never compares languages that can't share code.
+It only looks across files, so 2 similar functions in the same file are fine. It also never compares languages that can't share code, or 2 versions of the same Rust trait method, since every type has to write its own.
 
 Code you moved or renamed in one step doesn't count as new. Neither does anything from a `git pull`, `checkout` or `merge`, or what you edit yourself between messages. If 2 sessions work in the same folder and it can't tell who wrote something, neither gets a warning.
 
 ## Leaving things out
 
-Tests, tiny functions, and functions that only return a value or raise an error are always skipped. So is everything git ignores.
+Tests and tiny functions are always skipped. So are functions that only return a value, raise an error or pass their parameters on to another function. Anything git ignores is left out too.
 
 - To skip more paths, put a `.wehavethatignore` in the top folder. It works like a `.gitignore`.
 - To keep one copy on purpose, write the comment `wehavethat: intended` in the function or right above it.
